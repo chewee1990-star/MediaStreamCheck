@@ -1,0 +1,3796 @@
+"""
+StreamCheck Web — browser UI for the StreamCheck scanning engine.
+
+Run:  py -3.11 StreamCheckWeb.py
+Open: http://127.0.0.1:8766
+
+Optional environment variables:
+  STREAMCHECK_PORT   change the port (default 8766)
+  STREAMCHECK_TOKEN  require a login token (use ?token=... on first load)
+  STREAMCHECK_HOST   bind address (default 127.0.0.1)
+
+StreamCheck is web-only. streamcheck_core.py is the shared scanning engine
+that this script imports; there is no desktop executable.
+"""
+
+import gzip
+import hashlib
+import io
+import json
+import os
+import queue
+import random
+import re
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import webbrowser
+import zipfile
+import xml.etree.ElementTree as ET
+from urllib.parse import quote_plus
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+
+import requests
+from flask import (
+    Flask, Response, jsonify, make_response, render_template, request,
+    stream_with_context,
+)
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import streamcheck_core as core  # noqa: E402
+
+try:
+    from rapidfuzz import fuzz
+    HAVE_RAPIDFUZZ = True
+except ImportError:  # pragma: no cover
+    import difflib
+    HAVE_RAPIDFUZZ = False
+
+try:
+    import openpyxl
+    HAVE_XLSX = True
+except ImportError:  # pragma: no cover
+    HAVE_XLSX = False
+
+try:
+    import waitress
+    HAVE_WAITRESS = True
+except ImportError:  # pragma: no cover
+    HAVE_WAITRESS = False
+
+try:
+    import mutagen
+    from mutagen.easyid3 import EasyID3  # noqa: F401
+    HAVE_MUTAGEN = True
+except ImportError:  # pragma: no cover
+    HAVE_MUTAGEN = False
+
+try:
+    import ytmusicapi
+    HAVE_YTMUSICAPI = True
+except ImportError:  # pragma: no cover
+    HAVE_YTMUSICAPI = False
+
+PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
+HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
+TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
+
+DATA_DIR = os.path.join(core.CONFIG_DIR, "web")
+os.makedirs(DATA_DIR, exist_ok=True)
+LOG_PATH = os.path.join(DATA_DIR, "errors.log")
+LOOKUP_DIR = os.path.join(DATA_DIR, "lookups")
+IMDB_DIR = os.path.join(DATA_DIR, "imdb")
+os.makedirs(LOOKUP_DIR, exist_ok=True)
+os.makedirs(IMDB_DIR, exist_ok=True)
+
+app = Flask(__name__)
+
+
+class RateLimiter:
+    """Token-bucket limiter shared by every worker thread."""
+
+    def __init__(self, per_minute=60):
+        self.lock = threading.Lock()
+        self.rate = max(1, int(per_minute or 60))
+        self.tokens = float(self.rate)
+        self.updated = time.monotonic()
+
+    def configure(self, per_minute):
+        with self.lock:
+            self.rate = max(1, int(per_minute or 60))
+            self.tokens = min(float(self.rate), self.tokens)
+
+    def acquire(self):
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                self.tokens = min(
+                    float(self.rate),
+                    self.tokens + (now - self.updated) * self.rate / 60.0,
+                )
+                self.updated = now
+                if self.tokens >= 1:
+                    self.tokens -= 1
+                    return
+                wait = (1 - self.tokens) * 60.0 / self.rate
+            time.sleep(min(wait, 1.0))
+
+
+TMDB_LIMITER = RateLimiter(60)
+EXPLANATIONS = {}
+IMDB_INDEX = {}
+IMDB_LOCK = threading.Lock()
+IMDB_META = {"loaded": False, "count": 0, "source": ""}
+
+
+# ---------------------------------------------------------------------------
+# Config / cache
+# ---------------------------------------------------------------------------
+def load_config():
+    try:
+        with open(core.CONFIG_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(data):
+    core._atomic_write_json(core.CONFIG_PATH, data, indent=2)
+
+
+def load_cache():
+    try:
+        with open(core.CACHE_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# Event hub (SSE)
+# ---------------------------------------------------------------------------
+class EventHub:
+    def __init__(self):
+        self.clients = []
+        self.lock = threading.Lock()
+        self.last = None
+
+    def subscribe(self):
+        client = queue.Queue(maxsize=24)
+        with self.lock:
+            self.clients.append(client)
+            if self.last is not None:
+                client.put(self.last)
+        return client
+
+    def unsubscribe(self, client):
+        with self.lock:
+            if client in self.clients:
+                self.clients.remove(client)
+
+    def publish(self, payload):
+        with self.lock:
+            self.last = payload
+            for client in list(self.clients):
+                try:
+                    client.put_nowait(payload)
+                except queue.Full:
+                    pass
+
+
+HUB = EventHub()
+
+STATE = {
+    "scanning": False, "paused": False, "current": 0, "total": 0,
+    "filename": "", "message": "Ready", "started": None, "finished": None,
+    "results": 0, "services": [], "errors": [], "source": "Folder",
+    "library_kind": "video",
+    "counts": {"video": 0, "music": 0, "audiobook": 0, "comic": 0},
+}
+
+# --- Music / audiobook / comic libraries (separate from the video cache) ---
+AUDIO_EXTENSIONS = {
+    ".mp3", ".flac", ".ogg", ".oga", ".m4a", ".m4b", ".aac", ".opus",
+    ".wav", ".wma", ".aif", ".aiff", ".alac", ".ape",
+}
+COMIC_EXTENSIONS = {".cbz", ".cbr", ".cb7", ".cbt", ".cbta", ".pdf", ".epub"}
+LIBRARY_KINDS = ("video", "music", "audiobook", "comic")
+
+MUSIC_CACHE_PATH = os.path.join(DATA_DIR, "music_cache.json")
+AUDIOBOOK_CACHE_PATH = os.path.join(DATA_DIR, "audiobook_cache.json")
+COMIC_CACHE_PATH = os.path.join(DATA_DIR, "comic_cache.json")
+MUSIC_CACHE_VERSION = 1
+
+MUSIC_ROWS = []
+AUDIOBOOK_ROWS = []
+COMIC_ROWS = []
+MUSIC_CACHE = {}
+AUDIOBOOK_CACHE = {}
+COMIC_CACHE = {}
+LIBRARY_LOCK = threading.Lock()
+
+SPOTIFY_TOKEN = {"access_token": None, "expires_at": 0}
+SPOTIFY_LOCK = threading.Lock()
+
+
+def normalise_kind(cfg):
+    kind = str((cfg or {}).get("library_kind") or (cfg or {}).get("library_type") or "video").lower()
+    return kind if kind in LIBRARY_KINDS else "video"
+
+
+def rows_for_kind(kind):
+    return {
+        "music": MUSIC_ROWS, "audiobook": AUDIOBOOK_ROWS, "comic": COMIC_ROWS,
+    }.get(kind, engine.all_results)
+
+
+def cache_path_for_kind(kind):
+    return {
+        "music": MUSIC_CACHE_PATH, "audiobook": AUDIOBOOK_CACHE_PATH,
+        "comic": COMIC_CACHE_PATH,
+    }.get(kind, core.CACHE_PATH)
+
+
+def cache_for_kind(kind):
+    return {
+        "music": MUSIC_CACHE, "audiobook": AUDIOBOOK_CACHE, "comic": COMIC_CACHE,
+    }.get(kind, engine.scan_cache)
+
+
+def set_rows_for_kind(kind, rows):
+    global MUSIC_ROWS, AUDIOBOOK_ROWS, COMIC_ROWS
+    if kind == "music":
+        MUSIC_ROWS = rows
+    elif kind == "audiobook":
+        AUDIOBOOK_ROWS = rows
+    elif kind == "comic":
+        COMIC_ROWS = rows
+    else:
+        engine.all_results = rows
+    with STATE_LOCK:
+        STATE.setdefault("counts", {}).update({
+            "video": len(engine.all_results), "music": len(MUSIC_ROWS),
+            "audiobook": len(AUDIOBOOK_ROWS), "comic": len(COMIC_ROWS),
+        })
+
+
+def publish_state():
+    with STATE_LOCK:
+        payload = dict(STATE)
+        payload["errors"] = list(STATE["errors"][-40:])
+    HUB.publish(payload)
+
+
+STATE_LOCK = threading.Lock()
+ERROR_LOG = []
+ERROR_LOG_LOCK = threading.Lock()
+PAUSE_EVENT = threading.Event()   # set = running, clear = paused
+NEGATIVE_CACHE = set()
+NEGATIVE_LOCK = threading.Lock()
+
+# One lock per lookup-cache file: worker threads must not read-modify-write
+# the same JSON file concurrently (Windows replace races / lost updates).
+LOOKUP_LOCKS = {}
+LOOKUP_LOCKS_GUARD = threading.Lock()
+
+
+def _lookup_lock(name):
+    with LOOKUP_LOCKS_GUARD:
+        return LOOKUP_LOCKS.setdefault(name, threading.Lock())
+
+
+def add_error(message):
+    entry = {"time": datetime.now().strftime("%H:%M:%S"), "message": str(message)}
+    with STATE_LOCK:
+        STATE["errors"].append(entry)
+        STATE["errors"] = STATE["errors"][-200:]
+    try:
+        with ERROR_LOG_LOCK:
+            with open(LOG_PATH, "a", encoding="utf-8") as fh:
+                fh.write(f"{entry['time']}  {entry['message']}\n")
+    except OSError:
+        pass
+    publish_state()
+
+
+def lookup_cache(name, key, ttl=86400):
+    """Small JSON disk cache with TTL for third-party lookups."""
+    path = os.path.join(LOOKUP_DIR, f"{name}.json")
+    try:
+        with _lookup_lock(name):
+            with open(path, "r", encoding="utf-8") as fh:
+                store = json.load(fh)
+            entry = store.get(key) if isinstance(store, dict) else None
+            if entry and time.time() - entry.get("at", 0) < ttl:
+                return entry.get("value")
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def lookup_cache_set(name, key, value):
+    """Read-modify-write under a per-file lock; failures here are never fatal
+    (the cache is an optimisation), so a locked file just skips the write
+    instead of failing the track being scanned."""
+    path = os.path.join(LOOKUP_DIR, f"{name}.json")
+    try:
+        with _lookup_lock(name):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    store = json.load(fh)
+                if not isinstance(store, dict):
+                    store = {}
+            except (OSError, ValueError):
+                store = {}
+            store[key] = {"at": time.time(), "value": value}
+            core._atomic_write_json(path, store)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Headless engine adapter
+# ---------------------------------------------------------------------------
+def build_engine():
+    engine = object.__new__(core.MediaStreamCheckerApp)
+    engine.cache_lock = threading.Lock()
+    engine._thread_local = threading.local()
+    engine.search_cache = {}
+    engine.provider_cache = {}
+    engine.detail_cache = {}
+    engine.server_item_ids = {}
+    engine.server_watched = {}
+    engine.server_guids = {}
+    engine.scan_cache = {}
+    engine.cancel_event = threading.Event()
+    engine._ui_queue = queue.Queue()
+    engine._closing = False
+    engine.auth_error_shown = False
+    engine.enrich_details = True
+    engine.all_results = []
+    engine.config = load_config()
+    engine.server_config = engine.config.get("server", {})
+
+    def headless_on_ui(func, *args):
+        """Route Tk callbacks into our log instead of a Tk main loop."""
+        name = getattr(func, "__name__", "")
+        if name == "_log_error":
+            add_error(args[0] if args else "TMDb error")
+        # progress, notifications and dialogs are handled by the web layer
+
+    engine._on_ui = headless_on_ui
+    return engine
+
+
+engine = build_engine()
+engine.scan_cache = load_cache()
+ORIGINAL_SEARCH_CANDIDATES = engine.search_candidates
+ORIGINAL_REQUEST = engine._request_with_retry
+
+
+def rate_limited_request(url, params=None, headers=None):
+    if "api.themoviedb.org" in str(url):
+        TMDB_LIMITER.acquire()
+    return ORIGINAL_REQUEST(url, params=params, headers=headers)
+
+
+engine._request_with_retry = rate_limited_request
+
+
+# ---------------------------------------------------------------------------
+# Matching helpers
+# ---------------------------------------------------------------------------
+ARTICLES = re.compile(r"^(the|a|an)\s+", re.IGNORECASE)
+
+
+def normalise_title(title):
+    text = unicodedata.normalize("NFKD", str(title or ""))
+    text = text.encode("ascii", "ignore").decode("ascii").lower()
+    text = re.sub(r"[^\w\s]+", " ", text)
+    text = ARTICLES.sub("", text.strip())
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def match_score(title, candidate, year=None, episodes=None):
+    wanted = normalise_title(title)
+    got = normalise_title(candidate.get("title") or "")
+    if HAVE_RAPIDFUZZ:
+        base = max(fuzz.WRatio(wanted, got), fuzz.token_set_ratio(wanted, got))
+    else:
+        base = difflib.SequenceMatcher(None, wanted, got).ratio() * 100
+    if year and str(candidate.get("year") or "") == str(year):
+        base += 10
+    if episodes and candidate.get("media_type") == "tv":
+        base += 4
+    return min(100, max(0, round(base)))
+
+
+def ffprobe_tags(path):
+    """Read embedded IMDb/TVDB/TMDb tags from MKV/MP4 when ffprobe exists."""
+    if not shutil_which("ffprobe"):
+        return {}
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json",
+             "-show_format", path],
+            capture_output=True, text=True, timeout=12,
+        )
+        tags = (json.loads(result.stdout).get("format") or {}).get("tags") or {}
+        ids = {}
+        for key, value in tags.items():
+            lowered = key.lower().replace("_", "")
+            text = str(value).strip()
+            if lowered in ("imdb", "imdbid") and text.startswith("tt"):
+                ids["imdb"] = text
+            elif lowered in ("tmdb", "tmdbid") and text.isdigit():
+                ids["tmdb"] = text
+            elif lowered in ("tvdb", "tvdbid") and text.isdigit():
+                ids["tvdb"] = text
+        return ids
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def shutil_which(name):
+    import shutil
+    return shutil.which(name)
+
+
+def hint_ids(path):
+    ids = {}
+    hint = engine._read_nfo_hint(path)
+    if hint and hint.get("tmdb_id"):
+        ids["tmdb"] = str(hint["tmdb_id"])
+    ids.update(engine.server_guids.get(path, {}))
+    for key, value in ffprobe_tags(path).items():
+        ids.setdefault(key, value)
+    return ids
+
+
+def tmdb_find(api_key, media_type, external, value):
+    """Resolve an external ID to a TMDb match via /find."""
+    source = {
+        "imdb": "imdb_id", "tvdb": "tvdb_id", "tmdb": "tmdb_id",
+    }.get(external)
+    if not source or not value or not api_key:
+        return None
+    if external == "tmdb":
+        return engine._fetch_tmdb_by_id(api_key, media_type, value)
+    try:
+        url = f"https://api.themoviedb.org/3/find/{value}"
+        response = engine._request_with_retry(
+            url, params={"api_key": api_key, "external_source": source,
+                         "language": "en-US"}
+        )
+        response.raise_for_status()
+        key = "movie_results" if media_type == "movie" else "tv_results"
+        results = response.json().get(key) or []
+        if not results:
+            return None
+        match = engine._match_from_result(results[0])
+        match["confidence"] = 100
+        return match
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def tvmaze_lookup(title):
+    """Free TV lookup; used to resolve a TMDb ID and to cross-check titles."""
+    cache_key = normalise_title(title)
+    cached = lookup_cache("tvmaze", cache_key)
+    if cached is not None:
+        return cached
+    try:
+        response = engine._request_with_retry(
+            "https://api.tvmaze.com/singlesearch/shows",
+            params={"q": title},
+        )
+        response.raise_for_status()
+        data = response.json()
+    except (requests.RequestException, ValueError):
+        return None
+    result = {
+        "id": data.get("id"),
+        "title": data.get("name", ""),
+        "externals": data.get("externals") or {},
+        "premiered": (data.get("premiered") or "")[:4],
+        "runtime": data.get("runtime") or 0,
+    }
+    lookup_cache_set("tvmaze", cache_key, result)
+    return result
+
+
+def omdb_lookup(title, year, api_key):
+    if not api_key:
+        return None
+    try:
+        response = engine._request_with_retry(
+            "https://www.omdbapi.com/",
+            params={"t": title, "y": year or "", "apikey": api_key},
+        )
+        response.raise_for_status()
+        data = response.json()
+        imdb = data.get("imdbID")
+        if data.get("Response") == "True" and imdb:
+            return {"imdb": imdb, "title": data.get("Title", title)}
+    except (requests.RequestException, ValueError):
+        pass
+    return None
+
+
+def anilist_lookup(title):
+    """Public GraphQL endpoint — no key. Returns an agreement signal for anime."""
+    cache_key = normalise_title(title)
+    cached = lookup_cache("anilist", cache_key)
+    if cached is not None:
+        return cached
+    query = (
+        "query ($q: String){ Media(search: $q, type: ANIME){ "
+        "title{romaji english} seasonYear } }"
+    )
+    try:
+        response = engine._request_with_retry(
+            "https://graphql.anilist.co",
+            params={"query": query, "variables": json.dumps({"q": title})},
+        )
+        response.raise_for_status()
+        media = (response.json().get("data") or {}).get("Media") or {}
+        names = [v for v in (media.get("title") or {}).values() if v]
+        result = {"titles": names, "year": str(media.get("seasonYear") or "")}
+        lookup_cache_set("anilist", cache_key, result)
+        return result
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def thetvdb_lookup(key, title, media_type):
+    """TheTVDB v4 — strong episode data for long-running shows."""
+    if not key or media_type != "tv":
+        return None
+    cache_key = normalise_title(title)
+    cached = lookup_cache("thetvdb", cache_key)
+    if cached is not None:
+        return cached
+    try:
+        login = requests.post(
+            "https://api4.thetvdb.com/v4/login",
+            json={"apiKey": key}, timeout=15,
+        )
+        token = ((login.json().get("data") or {}).get("token"))
+        if not token:
+            return None
+        headers = {"Authorization": f"Bearer {token}"}
+        result = requests.get(
+            "https://api4.thetvdb.com/v4/search/series",
+            params={"name": title}, headers=headers, timeout=15,
+        )
+        result.raise_for_status()
+        series = (result.json().get("data") or [])
+        if not series:
+            lookup_cache_set("thetvdb", cache_key, None)
+            return None
+        item = series[0]
+        ids = {}
+        for remote in item.get("remoteIds") or []:
+            source = str(remote.get("sourceName", "")).lower()
+            if source in ("tmdb", "imdb", "tvdb") and remote.get("id"):
+                ids[source] = str(remote["id"])
+        out = {"title": item.get("seriesName", title), "ids": ids,
+               "year": (item.get("firstAired") or "")[:4]}
+        lookup_cache_set("thetvdb", cache_key, out)
+        return out
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def trakt_lookup(client_id, title, media_type):
+    """Trakt — id / ratings cross-reference (client id, no OAuth needed)."""
+    if not client_id:
+        return None
+    cache_key = f"{media_type}:{normalise_title(title)}"
+    cached = lookup_cache("trakt", cache_key)
+    if cached is not None:
+        return cached
+    try:
+        response = requests.get(
+            "https://api.trakt.tv/search",
+            params={"query": title, "type": "show" if media_type == "tv" else "movie"},
+            headers={
+                "trakt-api-version": "2", "trakt-api-key": client_id,
+                "User-Agent": "StreamCheck",
+            },
+            timeout=15,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not data:
+            lookup_cache_set("trakt", cache_key, None)
+            return None
+        ids = ((data[0].get("show") or data[0].get("movie") or {}).get("ids") or {})
+        out = {"title": title, "ids": {
+            key: str(value) for key, value in ids.items()
+            if key in ("tmdb", "imdb", "tvdb") and value
+        }}
+        lookup_cache_set("trakt", cache_key, out)
+        return out
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def anidb_lookup(title):
+    """AniDB HTTP API — anime title cross-check (no credentials)."""
+    cache_key = normalise_title(title)
+    cached = lookup_cache("anidb", cache_key)
+    if cached is not None:
+        return cached
+    try:
+        import xml.etree.ElementTree as ET
+        response = requests.get(
+            "http://api.anidb.net:9001/httpapi",
+            params={"request": "anime", "name": title},
+            headers={"User-Agent": "StreamCheck"}, timeout=8,
+        )
+        response.raise_for_status()
+        root = ET.fromstring(response.text)
+        names = [node.text for node in root.findall(".//title") if node.text]
+        out = {"titles": names[:12]}
+        lookup_cache_set("anidb", cache_key, out)
+        return out
+    except (requests.RequestException, ValueError, Exception):
+        return None
+
+
+def opensubtitles_hash(path):
+    """OpenSubtitles movie hash: size + 64 KiB head/tail, little-endian words."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            head = fh.read(65536)
+            fh.seek(-65536, os.SEEK_END)
+            tail = fh.read(65536)
+        value = size
+        for chunk in (head, tail):
+            for offset in range(0, len(chunk) - 7, 8):
+                value = (value + int.from_bytes(
+                    chunk[offset:offset + 8], "little"
+                )) & 0xFFFFFFFFFFFFFFFF
+        return f"{value:016x}"
+    except OSError:
+        return None
+
+
+def opensubtitles_lookup(path, api_key):
+    """Exact release lookup via OpenSubtitles movie hash."""
+    if not path or not api_key:
+        return None
+    movie_hash = opensubtitles_hash(path)
+    if not movie_hash:
+        return None
+    cache_key = f"hash:{movie_hash}"
+    cached = lookup_cache("opensubtitles", cache_key, ttl=86400 * 30)
+    if cached is not None:
+        return cached
+    try:
+        response = requests.get(
+            "https://api.opensubtitles.com/api/v1/subtitles",
+            params={"moviehash": movie_hash},
+            headers={
+                "X-API-Key": api_key, "User-Agent": "StreamCheck",
+                "Accept": "application/json",
+            },
+            timeout=15,
+        )
+        response.raise_for_status()
+        data = (response.json().get("data") or [])
+        if not data:
+            lookup_cache_set("opensubtitles", cache_key, None)
+            return None
+        attributes = data[0].get("attributes") or {}
+        imdb = (
+            attributes.get("moviehash_imdb")
+            or (attributes.get("movie") or {}).get("imdb_id")
+            or ""
+        )
+        out = {"imdb": imdb if str(imdb).startswith("tt") else "",
+               "title": attributes.get("title", "")}
+        lookup_cache_set("opensubtitles", cache_key, out)
+        return out
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def load_imdb_index():
+    """Lazy-load a local IMDb title.basics TSV (gzip) into a lookup index."""
+    global IMDB_META
+    with IMDB_LOCK:
+        if IMDB_META["loaded"]:
+            return IMDB_INDEX
+        path = os.path.join(IMDB_DIR, "title.basics.tsv.gz")
+        if not os.path.isfile(path):
+            IMDB_META["loaded"] = True
+            return IMDB_INDEX
+        import csv
+        try:
+            with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as fh:
+                reader = csv.DictReader(fh, delimiter="\t")
+                for row in reader:
+                    if row.get("titleType") not in ("movie", "tvMovie"):
+                        continue
+                    if row.get("isAdult") == "1":
+                        continue
+                    title = row.get("primaryTitle") or row.get("originalTitle") or ""
+                    original = row.get("originalTitle") or ""
+                    year = row.get("startYear") or ""
+                    if year == "\\N":
+                        year = ""
+                    for value in (title, original):
+                        norm = normalise_title(value)
+                        if not norm:
+                            continue
+                        bucket = IMDB_INDEX.setdefault(norm, [])
+                        if len(bucket) < 6:
+                            bucket.append((row["tconst"], year))
+            IMDB_META.update(loaded=True, count=len(IMDB_INDEX), source=path)
+        except (OSError, EOFError, ValueError):
+            IMDB_META["loaded"] = True
+        return IMDB_INDEX
+
+
+def imdb_lookup(title, year=None):
+    """Offline IMDb match from the downloaded dataset."""
+    index = load_imdb_index()
+    if not index:
+        return None
+    norm = normalise_title(title)
+    candidates = index.get(norm)
+    if not candidates:
+        prefix = norm[:4]
+        if len(prefix) < 3:
+            return None
+        candidates = [item for key, values in index.items()
+                      if key.startswith(prefix) for item in values][:40]
+        if not candidates:
+            return None
+        scored = [(match_score(title, {"title": key, "year": values[0][1]}), values)
+                  for key, values in index.items() if key.startswith(prefix)]
+        scored.sort(key=lambda x: -x[0])
+        candidates = scored[0][1] if scored else []
+    best = None
+    for imdb_id, imdb_year in candidates:
+        if year and imdb_year and str(year) != str(imdb_year):
+            continue
+        best = imdb_id
+        break
+    return best or (candidates[0][0] if candidates else None)
+
+
+def enhanced_search(api_key, title, media_type, year=None, filepath=None):
+    """Multi-source matching with an auditable score breakdown."""
+    cfg = CURRENT_CFG.get("cfg", {})
+    key = (title.lower(), media_type, year)
+    episodes = core._parse_episode_info(filepath)[1] if filepath else []
+    explanation = {
+        "query": title, "media_type": media_type, "year": year or "",
+        "sources_tried": [], "source_won": "", "base_score": 0,
+        "year_bonus": 0, "episode_bonus": 0, "agreement_bonus": 0,
+        "final_confidence": 0, "candidate_title": "", "notes": [],
+    }
+
+    def remember(result, source_name):
+        result = dict(result)
+        result["source"] = source_name
+        result["explanation"] = dict(explanation)
+        result["explanation"]["source_won"] = source_name
+        result["explanation"]["final_confidence"] = result.get("confidence", 0)
+        result["explanation"]["candidate_title"] = result.get("title", "")
+        if filepath:
+            EXPLANATIONS[filepath] = result["explanation"]
+        return result
+
+    # 1. Ground truth: server GUIDs, NFO ids and MKV tags.
+    if filepath:
+        hints = hint_ids(filepath)
+        explanation["sources_tried"].append("local ids")
+        for external, value in hints.items():
+            match = tmdb_find(api_key, media_type, external, value)
+            if match:
+                match["confidence"] = 100
+                explanation["notes"].append(f"resolved via {external}={value}")
+                return remember(match, f"local:{external}")
+
+    # 2. OpenSubtitles hash (exact release) when keyed.
+    if filepath and cfg.get("opensubtitles_key"):
+        explanation["sources_tried"].append("OpenSubtitles hash")
+        found = opensubtitles_lookup(filepath, cfg["opensubtitles_key"])
+        if found and found.get("imdb"):
+            match = tmdb_find(api_key, media_type, "imdb", found["imdb"])
+            if match:
+                match["confidence"] = 100
+                return remember(match, "opensubtitles")
+
+    # 3. Known miss.
+    with NEGATIVE_LOCK:
+        if key in NEGATIVE_CACHE:
+            return None
+
+    candidates = []
+    explanation["sources_tried"].append("TMDb search")
+    try:
+        candidates = ORIGINAL_SEARCH_CANDIDATES(
+            api_key, title, media_type, year=year, limit=8
+        )
+    except requests.RequestException:
+        pass
+    for candidate in candidates:
+        candidate["media_type"] = media_type
+        score = match_score(title, candidate, year, episodes)
+        candidate["confidence"] = score
+        candidate["source"] = "tmdb"
+
+    agreement = 0
+    # 4. Local offline IMDb dataset.
+    if cfg.get("use_imdb_offline", True) and IMDB_META.get("count"):
+        explanation["sources_tried"].append("local IMDb")
+        imdb_id = imdb_lookup(title, year)
+        if imdb_id:
+            match = tmdb_find(api_key, media_type, "imdb", imdb_id)
+            if match:
+                match["confidence"] = max(match.get("confidence", 0), 96)
+                match["source"] = "imdb-offline"
+                candidates.append(match)
+
+    # 5. TVmaze cross-check (TV only, no key).
+    if media_type == "tv" and cfg.get("use_tvmaze", True):
+        explanation["sources_tried"].append("TVmaze")
+        tv = tvmaze_lookup(title)
+        if tv:
+            for external in ("imdb", "tvdb"):
+                value = tv["externals"].get(external)
+                if value:
+                    match = tmdb_find(api_key, media_type, external, value)
+                    if match:
+                        match["confidence"] = max(
+                            match.get("confidence", 0),
+                            match_score(title, match, year, episodes),
+                        )
+                        match["source"] = f"tvmaze:{external}"
+                        candidates.append(match)
+                        break
+            if tv["title"] and match_score(title, {"title": tv["title"]}) >= 80:
+                agreement += 12
+
+    # 6. TheTVDB v4 (keyed).
+    if cfg.get("thetvdb_key") and media_type == "tv":
+        explanation["sources_tried"].append("TheTVDB")
+        tvdb = thetvdb_lookup(cfg["thetvdb_key"], title, media_type)
+        if tvdb:
+            for external, value in tvdb["ids"].items():
+                match = tmdb_find(api_key, media_type, external, value)
+                if match:
+                    match["confidence"] = max(match.get("confidence", 0), 95)
+                    match["source"] = "thetvdb"
+                    candidates.append(match)
+                    break
+            if tvdb["title"] and match_score(title, {"title": tvdb["title"]}) >= 80:
+                agreement += 8
+
+    # 7. Trakt cross-reference (client id).
+    if cfg.get("trakt_client_id"):
+        explanation["sources_tried"].append("Trakt")
+        trakt = trakt_lookup(cfg["trakt_client_id"], title, media_type)
+        if trakt:
+            for external, value in trakt["ids"].items():
+                match = tmdb_find(api_key, media_type, external, value)
+                if match:
+                    match["confidence"] = max(match.get("confidence", 0), 94)
+                    match["source"] = "trakt"
+                    candidates.append(match)
+                    break
+
+    # 8. OMDb keyed lookup.
+    if cfg.get("omdb_key"):
+        explanation["sources_tried"].append("OMDb")
+        found = omdb_lookup(title, year, cfg["omdb_key"])
+        if found and found.get("imdb"):
+            match = tmdb_find(api_key, media_type, "imdb", found["imdb"])
+            if match:
+                match["confidence"] = max(match.get("confidence", 0), 92)
+                match["source"] = "omdb"
+                candidates.append(match)
+
+    # 9. AniDB / AniList agreement signals for anime.
+    if cfg.get("use_anidb") and media_type == "tv":
+        explanation["sources_tried"].append("AniDB")
+        anime = anidb_lookup(title)
+        if anime and any(match_score(title, {"title": n}) >= 80
+                         for n in anime["titles"]):
+            agreement += 8
+    if cfg.get("use_anilist") and media_type == "tv":
+        explanation["sources_tried"].append("AniList")
+        anime = anilist_lookup(title)
+        if anime and any(match_score(title, {"title": n}) >= 80
+                         for n in anime["titles"]):
+            agreement += 8
+
+    if not candidates:
+        with NEGATIVE_LOCK:
+            NEGATIVE_CACHE.add(key)
+        return None
+
+    for candidate in candidates:
+        candidate["confidence"] = min(100, candidate.get("confidence", 0) + agreement)
+    candidates.sort(key=lambda c: (c.get("confidence", 0),
+                                   1 if c.get("source") != "tmdb" else 0), reverse=True)
+    best = candidates[0]
+    if best.get("confidence", 0) < int(cfg.get("review_threshold", 70)):
+        best["needs_review"] = True
+
+    explanation["agreement_bonus"] = agreement
+    explanation["year_bonus"] = 10 if year else 0
+    explanation["episode_bonus"] = 4 if episodes else 0
+    explanation["base_score"] = max(0, best.get("confidence", 0) - agreement
+                                    - explanation["year_bonus"]
+                                    - explanation["episode_bonus"])
+    explanation["final_confidence"] = best.get("confidence", 0)
+    return remember(best, best.get("source", "tmdb"))
+
+
+CURRENT_CFG = {"cfg": {}}
+engine.search_tmdb = enhanced_search
+
+
+# ---------------------------------------------------------------------------
+# Music / audiobook / comic: metadata, provider matching and row builders
+# ---------------------------------------------------------------------------
+def http_json(url, params=None, headers=None, timeout=12, retries=2):
+    """Best-effort JSON GET with 429/5xx backoff. Returns None on failure."""
+    last = None
+    for attempt in range(retries + 1):
+        try:
+            response = requests.get(url, params=params, headers=headers, timeout=timeout)
+            if response.status_code == 429 or 500 <= response.status_code < 600:
+                last = response
+                if attempt < retries:
+                    time.sleep(random.uniform(0.6, 1.6) * (attempt + 1))
+                    continue
+                return None
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError):
+            return None
+    return last
+
+
+def _first_text(values):
+    if values is None:
+        return ""
+    if isinstance(values, (list, tuple)):
+        for value in values:
+            text = _first_text(value)
+            if text:
+                return text
+        return ""
+    return str(values).strip()
+
+
+def _tag_value(tags, *keys):
+    if not tags:
+        return ""
+    lowered = {str(k).lower(): v for k, v in dict(tags).items()}
+    for key in keys:
+        if key.lower() in lowered:
+            text = _first_text(lowered[key.lower()])
+            if text:
+                return text
+    return ""
+
+
+def _parse_track_number(text):
+    match = re.search(r"(\d+)", str(text or ""))
+    return int(match.group(1)) if match else 0
+
+
+def _parse_year(text):
+    match = re.search(r"\b(19\d{2}|20\d{2})\b", str(text or ""))
+    return int(match.group(1)) if match else 0
+
+
+def parse_music_filename(filename, parent="", grandparent=""):
+    """Fallback 'Artist - Title', '01 - Artist - Title' parsing."""
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    stem = re.sub(r"\[(?:320|256|192|128) ?kbps\]", "", stem, flags=re.I)
+    stem = re.sub(r"\s+", " ", stem).strip()
+    track_no = 0
+    match = re.match(r"^(\d{1,3})[.\s_-]+(.+)$", stem)
+    rest = stem
+    if match:
+        track_no = int(match.group(1))
+        rest = match.group(2).strip(" -_")
+    artist, title = "", rest
+    parts = re.split(r"\s+-\s+", rest, maxsplit=1)
+    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+        artist, title = parts[0].strip(), parts[1].strip()
+    title = re.sub(r"\s+", " ", title).strip(" -_")
+    return {
+        "title": title, "artist": artist or grandparent or "",
+        "album": parent or "", "track_no": track_no,
+        "year": _parse_year(stem),
+    }
+
+
+def ffprobe_metadata(path):
+    """Tags/duration via ffprobe (already used for video tags)."""
+    if not shutil_which("ffprobe"):
+        return {}
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json",
+             "-show_format", "-show_streams", path],
+            capture_output=True, text=True, timeout=12,
+        )
+        data = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    fmt = data.get("format") or {}
+    tags = fmt.get("tags") or {}
+    stream = (data.get("streams") or [{}])[0]
+    duration = 0
+    try:
+        duration = int(float(fmt.get("duration") or stream.get("duration") or 0))
+    except (TypeError, ValueError):
+        duration = 0
+    return {
+        "tags": tags, "duration_sec": duration,
+        "codec": stream.get("codec_name", ""),
+        "bitrate": int(fmt.get("bit_rate") or stream.get("bit_rate") or 0),
+    }
+
+
+def read_audio_metadata(path):
+    """Unified track metadata: mutagen first, then ffprobe, then filename."""
+    meta = {
+        "filepath": path, "title": "", "artist": "", "album": "",
+        "album_artist": "", "composer": "", "author": "", "narrator": "",
+        "series": "", "series_index": "", "publisher": "", "year": 0,
+        "track_no": 0, "disc_no": 0, "genre": "", "isrc": "", "asin": "",
+        "isbn": "", "duration_sec": 0, "bitrate": 0, "codec": "",
+        "audio_format": os.path.splitext(path)[1].lower().lstrip(".").upper(),
+        "description": "", "has_cover": False,
+    }
+    parent = os.path.basename(os.path.dirname(os.path.abspath(path)))
+    grandparent = os.path.basename(os.path.dirname(
+        os.path.dirname(os.path.abspath(path))
+    ))
+
+    if HAVE_MUTAGEN:
+        try:
+            audio = mutagen.File(path)
+            if audio is not None:
+                tags = audio.tags or {}
+                meta["title"] = _tag_value(tags, "title", "TIT2", "©nam")
+                meta["artist"] = _tag_value(tags, "artist", "TPE1", "©ART", "aART")
+                meta["album_artist"] = _tag_value(tags, "albumartist", "album artist", "TPE2", "aART")
+                meta["album"] = _tag_value(tags, "album", "TALB", "©alb")
+                meta["composer"] = _tag_value(tags, "composer", "TCOM", "©wrt")
+                meta["author"] = _tag_value(tags, "author", "TCM", "writer", "©aut")
+                meta["narrator"] = _tag_value(tags, "narrator", "TCR", "readBy", "©narr")
+                meta["series"] = _tag_value(tags, "series", "TIT1", "series")
+                meta["series_index"] = _tag_value(tags, "series_index", "seriesindex", "TSI2")
+                meta["publisher"] = _tag_value(tags, "publisher", "TPUB", "©pub")
+                meta["genre"] = _tag_value(tags, "genre", "TCON", "©gen")
+                meta["isrc"] = _tag_value(tags, "isrc", "TSRC")
+                meta["asin"] = _tag_value(tags, "asin", "ASIN")
+                meta["isbn"] = _tag_value(tags, "isbn", "ISBN")
+                meta["description"] = _tag_value(tags, "description", "comment", "COMM", "desc", "©cmt")
+                meta["year"] = _parse_year(_tag_value(
+                    tags, "date", "year", "TYER", "TDRC", "©day"
+                ))
+                meta["track_no"] = _parse_track_number(_tag_value(
+                    tags, "tracknumber", "track", "TRCK", "trkn"
+                ))
+                meta["disc_no"] = _parse_track_number(_tag_value(
+                    tags, "discnumber", "disc", "TPOS", "disk"
+                ))
+                try:
+                    meta["duration_sec"] = int(getattr(audio.info, "length", 0) or 0)
+                except Exception:
+                    meta["duration_sec"] = 0
+                try:
+                    meta["bitrate"] = int(getattr(audio.info, "bitrate", 0) or 0)
+                except Exception:
+                    meta["bitrate"] = 0
+                pictures = _tag_value(tags, "APIC", "covr", "picture")
+                meta["has_cover"] = bool(pictures)
+        except Exception:
+            pass
+
+    if not meta["title"] or not meta["duration_sec"]:
+        probe = ffprobe_metadata(path)
+        tags = probe.get("tags") or {}
+        if tags:
+            meta["title"] = meta["title"] or _tag_value(tags, "title")
+            meta["artist"] = meta["artist"] or _tag_value(tags, "artist")
+            meta["album"] = meta["album"] or _tag_value(tags, "album")
+            meta["album_artist"] = meta["album_artist"] or _tag_value(
+                tags, "album_artist", "album artist")
+            meta["composer"] = meta["composer"] or _tag_value(tags, "composer")
+            meta["author"] = meta["author"] or _tag_value(tags, "author")
+            meta["narrator"] = meta["narrator"] or _tag_value(tags, "narrator", "readby")
+            meta["series"] = meta["series"] or _tag_value(tags, "series")
+            meta["publisher"] = meta["publisher"] or _tag_value(tags, "publisher")
+            meta["genre"] = meta["genre"] or _tag_value(tags, "genre")
+            meta["isrc"] = meta["isrc"] or _tag_value(tags, "isrc")
+            meta["asin"] = meta["asin"] or _tag_value(tags, "asin")
+            meta["isbn"] = meta["isbn"] or _tag_value(tags, "isbn")
+            meta["description"] = meta["description"] or _tag_value(tags, "description", "comment")
+            meta["year"] = meta["year"] or _parse_year(_tag_value(
+                tags, "date", "year"))
+            meta["track_no"] = meta["track_no"] or _parse_track_number(
+                _tag_value(tags, "track"))
+            meta["disc_no"] = meta["disc_no"] or _parse_track_number(
+                _tag_value(tags, "disc", "disc_number"))
+        meta["duration_sec"] = meta["duration_sec"] or probe.get("duration_sec", 0)
+        meta["bitrate"] = meta["bitrate"] or probe.get("bitrate", 0)
+        meta["codec"] = meta["codec"] or probe.get("codec", "")
+
+    fallback = parse_music_filename(path, parent, grandparent)
+    meta["title"] = meta["title"] or fallback["title"]
+    meta["artist"] = meta["artist"] or meta["album_artist"] or fallback["artist"]
+    meta["album"] = meta["album"] or fallback["album"]
+    meta["year"] = meta["year"] or fallback["year"]
+    meta["track_no"] = meta["track_no"] or fallback["track_no"]
+    try:
+        meta["file_size"] = os.path.getsize(path)
+    except OSError:
+        meta["file_size"] = 0
+    meta["isrc"] = re.sub(r"[^A-Z0-9]", "", str(meta["isrc"]).upper())
+    meta["asin"] = str(meta["asin"]).strip()
+    meta["isbn"] = re.sub(r"[^0-9Xx]", "", str(meta["isbn"]))
+    return meta
+
+
+def score_track_candidate(local, cand):
+    """0-100 score for an external music candidate against local tags."""
+    title_score = match_score(local.get("title", ""), {"title": cand.get("title", "")})
+    artist_score = match_score(local.get("artist", ""), {"title": cand.get("artist", "")})
+    score = round(title_score * 0.6 + artist_score * 0.4)
+    local_isrc = re.sub(r"[^A-Z0-9]", "", str(local.get("isrc", "")).upper())
+    cand_isrc = re.sub(r"[^A-Z0-9]", "", str(cand.get("isrc", "")).upper())
+    if local_isrc and cand_isrc and local_isrc == cand_isrc:
+        return 100
+    local_dur = int(local.get("duration_sec") or 0)
+    cand_dur = int(cand.get("duration_sec") or 0)
+    if local_dur and cand_dur:
+        diff = abs(local_dur - cand_dur)
+        if diff <= 2:
+            score += 10
+        elif diff <= 5:
+            score += 5
+        elif diff > 30:
+            score -= 20
+        elif diff > 15:
+            score -= 10
+    if local.get("album") and cand.get("album"):
+        if normalise_title(local["album"]) == normalise_title(cand["album"]):
+            score += 5
+    if local.get("year") and cand.get("year") and int(local["year"]) == int(cand["year"]):
+        score += 3
+    return max(0, min(100, score))
+
+
+def spotify_access_token(cfg):
+    client_id = str(cfg.get("spotify_client_id") or "").strip()
+    client_secret = str(cfg.get("spotify_client_secret") or "").strip()
+    if not client_id or not client_secret:
+        return None
+    with SPOTIFY_LOCK:
+        if SPOTIFY_TOKEN["access_token"] and SPOTIFY_TOKEN["expires_at"] > time.time() + 30:
+            return SPOTIFY_TOKEN["access_token"]
+        try:
+            response = requests.post(
+                "https://accounts.spotify.com/api/token",
+                data={"grant_type": "client_credentials"},
+                auth=(client_id, client_secret), timeout=15,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except (requests.RequestException, ValueError):
+            return None
+        SPOTIFY_TOKEN["access_token"] = data.get("access_token")
+        SPOTIFY_TOKEN["expires_at"] = time.time() + int(data.get("expires_in", 3600) or 3600)
+        return SPOTIFY_TOKEN["access_token"]
+
+
+def parse_spotify_tracks(payload):
+    items = ((payload or {}).get("tracks") or {}).get("items") or []
+    out = []
+    for item in items:
+        images = ((item.get("album") or {}).get("images") or [])
+        out.append({
+            "title": item.get("name", ""),
+            "artist": ", ".join(a.get("name", "") for a in item.get("artists") or []),
+            "album": (item.get("album") or {}).get("name", ""),
+            "duration_sec": int((item.get("duration_ms") or 0) / 1000),
+            "year": _parse_year((item.get("album") or {}).get("release_date", "")),
+            "url": (item.get("external_urls") or {}).get("spotify", ""),
+            "external_id": item.get("id", ""),
+            "artwork_url": images[0].get("url", "") if images else "",
+            "preview_url": item.get("preview_url", "") or "",
+        })
+    return out
+
+
+def spotify_track_search(local, cfg):
+    token = spotify_access_token(cfg)
+    if not token:
+        return []
+    isrc = re.sub(r"[^A-Z0-9]", "", str(local.get("isrc", "")).upper())
+    if isrc:
+        query = f"isrc:{isrc}"
+    elif local.get("artist"):
+        query = f'track:"{local["title"]}" artist:"{local["artist"]}"'
+    else:
+        query = local.get("title", "")
+    payload = http_json(
+        "https://api.spotify.com/v1/search",
+        params={"q": query, "type": "track", "limit": 5,
+                "market": cfg.get("spotify_market") or cfg.get("region") or "GB"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    return parse_spotify_tracks(payload)
+
+
+def parse_deezer_tracks(payload):
+    out = []
+    for item in (payload or {}).get("data") or []:
+        album = item.get("album") or {}
+        out.append({
+            "title": item.get("title", ""), "artist": (item.get("artist") or {}).get("name", ""),
+            "album": album.get("title", ""), "duration_sec": int(item.get("duration") or 0),
+            "year": _parse_year(album.get("release_date", "")),
+            "url": item.get("link", ""), "external_id": str(item.get("id", "")),
+            "artwork_url": album.get("cover_xl") or album.get("cover_big") or "",
+            "preview_url": item.get("preview", "") or "",
+            "isrc": item.get("isrc", ""),
+        })
+    return out
+
+
+def deezer_track_search(local):
+    key = f"{normalise_title(local.get('artist',''))}|{normalise_title(local.get('title',''))}"
+    cached = lookup_cache("deezer", key, ttl=86400 * 14)
+    if cached is not None:
+        return cached
+    query = f'artist:"{local.get("artist","")}" track:"{local.get("title","")}"'
+    payload = http_json("https://api.deezer.com/search",
+                        params={"q": query, "limit": 5})
+    results = parse_deezer_tracks(payload)
+    lookup_cache_set("deezer", key, results)
+    return results
+
+
+def parse_itunes_songs(payload):
+    out = []
+    for item in (payload or {}).get("results") or []:
+        artwork = item.get("artworkUrl100", "").replace("100x100bb.jpg", "600x600bb.jpg")
+        out.append({
+            "title": item.get("trackName", ""), "artist": item.get("artistName", ""),
+            "album": item.get("collectionName", ""),
+            "duration_sec": int((item.get("trackTimeMillis") or 0) / 1000),
+            "year": _parse_year(item.get("releaseDate", "")),
+            "url": item.get("trackViewUrl", ""), "external_id": str(item.get("trackId", "")),
+            "artwork_url": artwork, "preview_url": item.get("previewUrl", "") or "",
+        })
+    return out
+
+
+def itunes_track_search(local, cfg):
+    key = f"{cfg.get('region','GB')}|{normalise_title(local.get('artist',''))}|{normalise_title(local.get('title',''))}"
+    cached = lookup_cache("itunes", key, ttl=86400 * 14)
+    if cached is not None:
+        return cached
+    payload = http_json(
+        "https://itunes.apple.com/search",
+        params={"term": f"{local.get('artist','')} {local.get('title','')}".strip(),
+                "entity": "song", "limit": 5,
+                "country": (cfg.get("spotify_market") or cfg.get("region") or "GB").upper()},
+    )
+    results = parse_itunes_songs(payload)
+    lookup_cache_set("itunes", key, results)
+    return results
+
+
+def parse_musicbrainz_recordings(payload):
+    out = []
+    for item in (payload or {}).get("recordings") or []:
+        credits = item.get("artist-credit") or []
+        artist = ""
+        if credits:
+            first = credits[0]
+            artist = first.get("name") or (first.get("artist") or {}).get("name", "")
+        isrcs = item.get("isrcs") or []
+        releases = item.get("releases") or []
+        out.append({
+            "title": item.get("title", ""), "artist": artist,
+            "album": (releases[0].get("title", "") if releases else ""),
+            "duration_sec": int((item.get("length") or 0) / 1000),
+            "year": _parse_year(item.get("first-release-date", "")),
+            "url": f"https://musicbrainz.org/recording/{item.get('id','')}",
+            "external_id": item.get("id", ""),
+            "isrc": isrcs[0] if isrcs else "",
+        })
+    return out
+
+
+def musicbrainz_track_search(local):
+    key = f"{normalise_title(local.get('artist',''))}|{normalise_title(local.get('title',''))}"
+    cached = lookup_cache("musicbrainz", key, ttl=86400 * 30)
+    if cached is not None:
+        return cached
+    query = f'recording:"{local.get("title","")}"'
+    if local.get("artist"):
+        query += f' AND artist:"{local["artist"]}"'
+    payload = http_json(
+        "https://musicbrainz.org/ws/2/recording/",
+        params={"query": query, "fmt": "json", "limit": 5},
+        headers={"User-Agent": "StreamCheck/2.0 (local-media checker)"},
+        timeout=15, retries=3,
+    )
+    results = parse_musicbrainz_recordings(payload)
+    lookup_cache_set("musicbrainz", key, results)
+    return results
+
+
+def youtube_music_search(local, cfg):
+    """ytmusicapi when installed, else a plain search link (unverified)."""
+    query = f"{local.get('artist','')} {local.get('title','')}".strip()
+    if HAVE_YTMUSICAPI:
+        try:
+            yt = ytmusicapi.YTMusic()
+            results = yt.search(query, filter="songs", limit=3) or []
+        except Exception:
+            results = []
+        candidates = []
+        for item in results:
+            artists = item.get("artists") or []
+            thumbs = item.get("thumbnails") or []
+            candidates.append({
+                "title": item.get("title", ""),
+                "artist": ", ".join(a.get("name", "") for a in artists if isinstance(a, dict)),
+                "album": (item.get("album") or {}).get("name", "") if isinstance(item.get("album"), dict) else "",
+                "duration_sec": int(item.get("duration_seconds") or 0),
+                "url": f"https://music.youtube.com/watch?v={item.get('videoId','')}" if item.get("videoId") else "",
+                "external_id": item.get("videoId", ""),
+                "artwork_url": thumbs[-1].get("url", "") if thumbs else "",
+            })
+        if candidates:
+            return candidates, "ytmusicapi"
+    api_key = str(cfg.get("youtube_api_key") or "").strip()
+    if api_key:
+        payload = http_json(
+            "https://www.googleapis.com/youtube/v3/search",
+            params={"part": "snippet", "type": "video", "videoCategoryId": "10",
+                    "q": query, "maxResults": 3, "key": api_key},
+        )
+        candidates = []
+        for item in (payload or {}).get("items") or []:
+            video_id = (item.get("id") or {}).get("videoId", "")
+            snippet = item.get("snippet") or {}
+            candidates.append({
+                "title": local.get("title", ""), "artist": local.get("artist", ""),
+                "url": f"https://music.youtube.com/watch?v={video_id}" if video_id else "",
+                "external_id": video_id,
+            })
+        return candidates, "youtube-api"
+    return [{
+        "title": local.get("title", ""), "artist": local.get("artist", ""),
+        "url": f"https://music.youtube.com/search?q={quote_plus(query)}",
+        "external_id": "", "search_link": True,
+    }], "search-link"
+
+
+def best_candidate(local, candidates):
+    best, best_score = None, -1
+    for cand in candidates or []:
+        score = score_track_candidate(local, cand)
+        cand = dict(cand, confidence=score)
+        if score > best_score:
+            best, best_score = cand, score
+    return best
+
+
+def match_music_track(local, cfg):
+    """Check one track against the enabled streaming/catalogue services."""
+    threshold = int(cfg.get("review_threshold", 70) or 70)
+    providers, tried, notes = [], [], []
+    market = (cfg.get("spotify_market") or cfg.get("region") or "GB").upper()
+
+    def add(name, candidates, source_label):
+        tried.append(source_label)
+        best = best_candidate(local, candidates)
+        if not best:
+            notes.append(f"{name}: no candidate")
+            return
+        status = "search_link" if best.get("search_link") else "found"
+        providers.append({
+            "name": name, "url": best.get("url", ""),
+            "status": status, "confidence": best.get("confidence", 0) if not best.get("search_link") else None,
+            "external_id": best.get("external_id", ""),
+            "album": best.get("album", ""), "artwork_url": best.get("artwork_url", ""),
+            "preview_url": best.get("preview_url", ""),
+            "matched_title": best.get("title", ""), "matched_artist": best.get("artist", ""),
+        })
+
+    if cfg.get("use_spotify", True):
+        if cfg.get("spotify_client_id") and cfg.get("spotify_client_secret"):
+            add("Spotify", spotify_track_search(local, cfg), "Spotify")
+        else:
+            tried.append("Spotify (needs Client ID/Secret)")
+            providers.append({
+                "name": "Spotify", "status": "search_link", "confidence": None,
+                "url": "https://open.spotify.com/search/" + quote_plus(
+                    f"{local.get('artist','')} {local.get('title','')}".strip()),
+                "external_id": "", "search_link": True,
+            })
+    if cfg.get("use_youtube_music", True):
+        candidates, how = youtube_music_search(local, cfg)
+        add("YouTube Music", candidates, f"YouTube Music ({how})")
+    if cfg.get("use_deezer", True):
+        add("Deezer", deezer_track_search(local), "Deezer")
+    if cfg.get("use_apple_music", True):
+        add("Apple Music", itunes_track_search(local, cfg), "iTunes/Apple Music")
+    mb_id = ""
+    if cfg.get("use_musicbrainz", True):
+        tried.append("MusicBrainz")
+        mb = best_candidate(local, musicbrainz_track_search(local))
+        if mb:
+            mb_id = mb.get("external_id", "")
+            if local.get("isrc") and mb.get("isrc") and \
+                    re.sub(r"[^A-Z0-9]", "", local["isrc"].upper()) == \
+                    re.sub(r"[^A-Z0-9]", "", str(mb["isrc"]).upper()):
+                notes.append("MusicBrainz ISRC matches local tags")
+
+    found = [p for p in providers if p["status"] == "found" and (p["confidence"] or 0) >= 60]
+    confirmed = [p for p in found if (p["confidence"] or 0) >= threshold]
+    best_conf = max([p["confidence"] or 0 for p in found], default=0)
+    agreement = 8 * max(0, len(found) - 1)
+    if agreement:
+        notes.append(f"{len(found)} services agree on this recording (+{agreement})")
+    confidence = min(100, best_conf + agreement) if found else (best_conf or 0)
+    isrc_exact = any(
+        local.get("isrc") and (
+            (local["isrc"] == re.sub(r"[^A-Z0-9]", "", str(p.get("isrc", "")).upper()))
+        ) for p in []
+    )
+    artwork = next((p["artwork_url"] for p in providers if p.get("artwork_url")), "")
+    preview = next((p["preview_url"] for p in providers if p.get("preview_url")), "")
+    primary = None
+    for preferred in ("Spotify", "YouTube Music", "Apple Music", "Deezer"):
+        primary = next((p for p in confirmed if p["name"] == preferred), None) or primary
+    if primary is None:
+        primary = confirmed[0] if confirmed else None
+    explanation = {
+        "query": f"{local.get('artist','')} — {local.get('title','')}",
+        "sources_tried": tried,
+        "source_won": primary["name"] if primary else "",
+        "base_score": best_conf, "agreement_bonus": agreement,
+        "year_bonus": 0, "episode_bonus": 0,
+        "final_confidence": confidence,
+        "candidate_title": (primary or {}).get("matched_title", "") if primary else "",
+        "candidate_artist": (primary or {}).get("matched_artist", "") if primary else "",
+        "isrc": local.get("isrc", ""), "musicbrainz_id": mb_id,
+        "notes": notes,
+    }
+    return {
+        "providers": providers, "confirmed": [p["name"] for p in confirmed],
+        "confidence": confidence, "needs_review": confidence < threshold,
+        "artwork_url": artwork, "preview_url": preview,
+        "primary_url": (primary or {}).get("url", "") if primary else "",
+        "explanation": explanation,
+    }
+
+
+AUDIBLE_DOMAINS = {
+    "GB": "audible.co.uk", "US": "audible.com", "CA": "audible.ca",
+    "AU": "audible.com.au", "DE": "audible.de", "FR": "audible.fr",
+}
+AMAZON_DOMAINS = {
+    "GB": "amazon.co.uk", "US": "amazon.com", "CA": "amazon.ca",
+    "AU": "amazon.com.au", "DE": "amazon.de", "FR": "amazon.fr",
+}
+
+
+def isbn10_from_isbn13(isbn13):
+    digits = re.sub(r"[^0-9Xx]", "", str(isbn13 or ""))
+    if len(digits) != 13 or not digits.startswith("978"):
+        return ""
+    core = digits[3:12]
+    total = sum(int(d) * (10 - i) for i, d in enumerate(core))
+    check = (11 - (total % 11)) % 11
+    return core + ("X" if check == 10 else str(check))
+
+
+def amazon_product_url(isbn, region):
+    domain = AMAZON_DOMAINS.get((region or "GB").upper(), "amazon.co.uk")
+    asin = isbn10_from_isbn13(isbn) or re.sub(r"[^0-9Xx]", "", str(isbn or ""))
+    return f"https://www.{domain}/dp/{asin}" if asin else ""
+
+
+def search_url(template, query):
+    return template.format(q=quote_plus(str(query).strip()))
+
+
+# ---------------- Audiobooks ----------------
+def clean_book_title(text):
+    text = re.sub(r"\[(?:unabridged|abridged)\]", "", str(text or ""), flags=re.I)
+    text = re.sub(r"\(\s*(unabridged|abridged)\s*\)", "", text, flags=re.I)
+    return re.sub(r"\s+", " ", text).strip(" -_")
+
+
+def parse_audiobook_folder_name(name):
+    """'Author - Series #2 Title' / 'Title (Author)' folder heuristics."""
+    text = clean_book_title(os.path.basename(str(name or "")))
+    series, index = "", ""
+    match = re.search(r"\(([^()]+?)(?:,?\s*#?(\d+(?:\.\d+)?))?\)\s*$", text)
+    if match and match.group(1) and len(match.group(1)) < 60:
+        series = match.group(1).strip()
+        index = match.group(2) or ""
+        text = text[:match.start()].strip()
+    return text, series, index
+
+
+def group_audiobooks(metas, scan_root=""):
+    """Group chapter files into one record per book (folder/album/single file)."""
+    by_parent = Counter(os.path.dirname(m["filepath"]) for m in metas)
+    groups = {}
+    for meta in metas:
+        path = meta["filepath"]
+        parent = os.path.dirname(path)
+        if meta.get("album") and meta.get("artist") and by_parent[parent] >= 1 \
+                and meta.get("asin"):
+            key = ("asin", meta["asin"])
+        elif by_parent[parent] >= 2:
+            key = ("dir", parent)
+        elif meta.get("album"):
+            key = ("album", normalise_title(meta.get("author") or meta.get("artist", "")),
+                   normalise_title(meta["album"]))
+        else:
+            key = ("file", path)
+        group = groups.setdefault(key, {
+            "files": [], "metas": [], "parent": parent,
+        })
+        group["files"].append(path)
+        group["metas"].append(meta)
+
+    books = []
+    root_abs = os.path.abspath(scan_root) if scan_root else ""
+    for group in groups.values():
+        metas = sorted(
+            group["metas"],
+            key=lambda m: (m.get("disc_no") or 0, m.get("track_no") or 0, m["filepath"].lower()),
+        )
+        first = metas[0]
+        parent = group["parent"]
+        title = first.get("album") or ""
+        author = first.get("author") or first.get("artist") or first.get("album_artist") or ""
+        narrator = first.get("narrator") or ""
+        series = first.get("series") or ""
+        series_index = first.get("series_index") or ""
+
+        if len(metas) == 1 and by_parent[parent] == 1:
+            # Single-file book: prefer embedded title over chapter-style names.
+            title = title or clean_book_title(first.get("title", ""))
+            if not author and os.path.abspath(parent) != root_abs:
+                cand = os.path.basename(parent)
+                if normalise_title(cand) != normalise_title(first.get("album", "")):
+                    author = cand
+        else:
+            folder_title, folder_series, folder_index = parse_audiobook_folder_name(parent)
+            title = clean_book_title(title) or folder_title
+            series = series or folder_series
+            series_index = series_index or folder_index
+            if not author:
+                grand = os.path.basename(os.path.dirname(parent))
+                if grand and os.path.abspath(os.path.dirname(parent)) != root_abs:
+                    author = grand
+            if not title:
+                title = os.path.basename(parent)
+
+        years = [m["year"] for m in metas if m.get("year")]
+        isbns = [m["isbn"] for m in metas if m.get("isbn")]
+        asins = [m["asin"] for m in metas if m.get("asin")]
+        books.append({
+            "title": clean_book_title(title), "author": author,
+            "narrator": narrator, "series": series, "series_index": series_index,
+            "publisher": first.get("publisher", ""),
+            "year": years[0] if years else 0,
+            "isbn": isbns[0] if isbns else "", "asin": asins[0] if asins else "",
+            "files": [m["filepath"] for m in metas],
+            "chapters": len(metas),
+            "duration_sec": sum(int(m.get("duration_sec") or 0) for m in metas),
+            "file_size": sum(int(m.get("file_size") or 0) for m in metas),
+            "description": first.get("description", ""),
+            "filepath": parent if len(metas) > 1 else metas[0]["filepath"],
+            "metas": metas,
+        })
+    return sorted(books, key=lambda b: (b["author"].lower(), b["title"].lower()))
+
+
+def chapter_gaps(book):
+    """Missing chapter numbers inferred from track tags / filenames."""
+    numbers = []
+    for path in book.get("files", []):
+        meta = next((m for m in book.get("metas", []) if m["filepath"] == path), {})
+        number = int(meta.get("track_no") or 0) or _parse_track_number(
+            os.path.basename(path))
+        if number:
+            numbers.append(number)
+    if len(numbers) < 2:
+        return []
+    present = set(numbers)
+    return [n for n in range(min(present), max(present) + 1) if n not in present]
+
+
+def parse_spotify_audiobooks(payload):
+    items = ((payload or {}).get("audiobooks") or {}).get("items") or []
+    out = []
+    for item in items:
+        images = item.get("images") or []
+        authors = item.get("authors") or []
+        out.append({
+            "title": item.get("name", ""),
+            "artist": authors[0].get("name", "") if authors else "",
+            "album": item.get("publisher", ""),
+            "url": (item.get("external_urls") or {}).get("spotify", ""),
+            "external_id": item.get("id", ""),
+            "artwork_url": images[0].get("url", "") if images else "",
+            "duration_sec": int((item.get("total_hours") or 0) * 3600)
+            + int((item.get("total_minutes") or 0) * 60),
+        })
+    return out
+
+
+def spotify_audiobook_search(book, cfg):
+    token = spotify_access_token(cfg)
+    if not token:
+        return []
+    query = f'title:"{book["title"]}"'
+    if book.get("author"):
+        query += f' author:"{book["author"]}"'
+    payload = http_json(
+        "https://api.spotify.com/v1/search",
+        params={"q": query, "type": "audiobook", "limit": 5,
+                "market": cfg.get("spotify_market") or cfg.get("region") or "GB"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    return parse_spotify_audiobooks(payload)
+
+
+def parse_google_books(payload):
+    out = []
+    for item in (payload or {}).get("items") or []:
+        info = item.get("volumeInfo") or {}
+        identifiers = {}
+        for entry in info.get("industryIdentifiers") or []:
+            identifiers[entry.get("type", "")] = entry.get("identifier", "")
+        out.append({
+            "title": info.get("title", ""), "artist": (info.get("authors") or [""])[0],
+            "publisher": info.get("publisher", ""),
+            "year": _parse_year(info.get("publishedDate", "")),
+            "url": item.get("selfLink", "") or info.get("infoLink", ""),
+            "info_url": info.get("infoLink", ""),
+            "external_id": item.get("id", ""),
+            "isbn13": identifiers.get("ISBN_13", ""), "isbn10": identifiers.get("ISBN_10", ""),
+            "artwork_url": ((info.get("imageLinks") or {}).get("thumbnail", "")
+                            .replace("http://", "https://")),
+            "description": info.get("description", ""),
+        })
+    return out
+
+
+def google_books_search(title, author="", isbn=""):
+    cache_key = f"{normalise_title(author)}|{normalise_title(title)}|{isbn}"
+    cached = lookup_cache("google_books", cache_key, ttl=86400 * 30)
+    if cached is not None:
+        return cached
+    if isbn:
+        query = f"isbn:{isbn}"
+    elif author:
+        query = f'intitle:"{title}" inauthor:"{author}"'
+    else:
+        query = f'intitle:"{title}"'
+    payload = http_json("https://www.googleapis.com/books/v1/volumes",
+                        params={"q": query, "maxResults": 5})
+    results = parse_google_books(payload)
+    lookup_cache_set("google_books", cache_key, results)
+    return results
+
+
+def parse_open_library(payload):
+    out = []
+    for doc in (payload or {}).get("docs") or []:
+        cover_id = doc.get("cover_i")
+        out.append({
+            "title": doc.get("title", ""),
+            "artist": (doc.get("author_name") or [""])[0],
+            "year": int(doc.get("first_publish_year") or 0),
+            "isbn": (doc.get("isbn") or [""])[0],
+            "external_id": doc.get("key", ""),
+            "url": f"https://openlibrary.org{doc.get('key','')}" if doc.get("key") else "",
+            "artwork_url": f"https://covers.openlibrary.org/b/id/{cover_id}-L.jpg" if cover_id else "",
+        })
+    return out
+
+
+def open_library_search(title, author=""):
+    cache_key = f"{normalise_title(author)}|{normalise_title(title)}"
+    cached = lookup_cache("open_library", cache_key, ttl=86400 * 30)
+    if cached is not None:
+        return cached
+    params = {"title": title, "limit": 5}
+    if author:
+        params["author"] = author
+    payload = http_json("https://openlibrary.org/search.json", params=params)
+    results = parse_open_library(payload)
+    lookup_cache_set("open_library", cache_key, results)
+    return results
+
+
+def score_book_candidate(title, author, year, cand):
+    score = match_score(title, {"title": cand.get("title", "")})
+    if author:
+        score = round(score * 0.65 + match_score(author, {"title": cand.get("artist", "")}) * 0.35)
+    if year and cand.get("year") and int(year) == int(cand["year"]):
+        score += 5
+    return max(0, min(100, score))
+
+
+def match_audiobook(book, cfg):
+    threshold = int(cfg.get("review_threshold", 70) or 70)
+    region = (cfg.get("region") or "GB").upper()
+    providers, tried, notes = [], [], []
+    isbn = book.get("isbn", "")
+    # Google Books / Open Library are the bibliographic backbone for ISBNs.
+    google_books = google_books_search(book["title"], book.get("author", ""), isbn)
+    tried.append("Google Books")
+    best_gb = None
+    best_gb_score = -1
+    for cand in google_books:
+        s = score_book_candidate(book["title"], book.get("author", ""), book.get("year"), cand)
+        if s > best_gb_score:
+            best_gb, best_gb_score = cand, s
+    if best_gb and best_gb_score >= 70:
+        isbn = isbn or best_gb.get("isbn13") or best_gb.get("isbn10") or isbn
+        if best_gb.get("isbn13"):
+            isbn = best_gb["isbn13"]
+        notes.append(f"Google Books ISBN {isbn}" if isbn else "Google Books match")
+    else:
+        ol = open_library_search(book["title"], book.get("author", ""))
+        tried.append("Open Library")
+        best_ol = None
+        best_ol_score = -1
+        for cand in ol:
+            s = score_book_candidate(book["title"], book.get("author", ""), book.get("year"), cand)
+            if s > best_ol_score:
+                best_ol, best_ol_score = cand, s
+        if best_ol and best_ol_score >= 70 and not isbn:
+            isbn = best_ol.get("isbn", "")
+
+    def add(name, url, status, confidence=None, external_id="", artwork=""):
+        providers.append({
+            "name": name, "url": url or "", "status": status,
+            "confidence": confidence, "external_id": external_id,
+            "artwork_url": artwork, "preview_url": "",
+            "matched_title": book["title"], "matched_artist": book.get("author", ""),
+        })
+
+    if cfg.get("check_audible", True):
+        tried.append("Audible")
+        domain = AUDIBLE_DOMAINS.get(region, "audible.co.uk")
+        if book.get("asin"):
+            add("Audible", f"https://www.{domain}/pd/{book['asin']}", "found", 100, book["asin"])
+        else:
+            add("Audible",
+                search_url("https://www." + domain + "/search?keywords={q}",
+                           f"{book.get('author','')} {book['title']}"),
+                "search_link")
+    if cfg.get("check_spotify_audiobooks", True):
+        tried.append("Spotify audiobooks")
+        if cfg.get("spotify_client_id") and cfg.get("spotify_client_secret"):
+            cands = spotify_audiobook_search(book, cfg)
+            best, best_s = None, -1
+            for cand in cands:
+                s = score_book_candidate(book["title"], book.get("author", ""), book.get("year"), cand)
+                if s > best_s:
+                    best, best_s = cand, s
+            if best:
+                add("Spotify", best["url"], "found", best_s, best["external_id"], best.get("artwork_url", ""))
+            else:
+                notes.append("Spotify: no audiobook match in this market")
+        else:
+            notes.append("Spotify: add Client ID/Secret to check audiobooks")
+    if cfg.get("check_apple_books", True):
+        tried.append("Apple Books")
+        payload = http_json(
+            "https://itunes.apple.com/search",
+            params={"term": f"{book.get('author','')} {book['title']}".strip(),
+                    "entity": "audiobook", "limit": 5, "country": region},
+        )
+        cands = []
+        for item in (payload or {}).get("results") or []:
+            cands.append({
+                "title": item.get("trackName") or item.get("collectionName", ""),
+                "artist": item.get("artistName", ""),
+                "year": _parse_year(item.get("releaseDate", "")),
+                "url": item.get("trackViewUrl") or item.get("collectionViewUrl", ""),
+                "external_id": str(item.get("trackId") or item.get("collectionId", "")),
+                "artwork_url": item.get("artworkUrl100", "").replace("100x100bb.jpg", "600x600bb.jpg"),
+            })
+        best, best_s = None, -1
+        for cand in cands:
+            s = score_book_candidate(book["title"], book.get("author", ""), book.get("year"), cand)
+            if s > best_s:
+                best, best_s = cand, s
+        if best and best_s >= 60:
+            add("Apple Books", best["url"], "found", best_s, best["external_id"], best.get("artwork_url", ""))
+    if cfg.get("check_kindle", True):
+        tried.append("Kindle / Amazon")
+        if isbn:
+            add("Kindle / Amazon", amazon_product_url(isbn, region), "link",
+                None, re.sub(r"[^0-9Xx]", "", isbn))
+        else:
+            add("Kindle / Amazon",
+                search_url("https://" + AMAZON_DOMAINS.get(region, "amazon.co.uk") + "/s?k={q}+kindle",
+                           f"{book.get('author','')} {book['title']}"),
+                "search_link")
+    if cfg.get("check_kobo", True):
+        tried.append("Kobo")
+        add("Kobo", search_url("https://www.kobo.com/search?query={q}",
+                               f"{book.get('author','')} {book['title']}"), "search_link")
+
+    found = [p for p in providers if p["status"] in ("found", "link")]
+    # ISBN-backed Amazon links are product pages, not proof of a Kindle
+    # edition, so they don't confirm availability on their own.
+    confirmed = [p for p in found if p["status"] == "found" and (p["confidence"] or 0) >= threshold]
+    best_conf = max([p["confidence"] or 0 for p in confirmed], default=0)
+    artwork = ""
+    if best_gb:
+        artwork = best_gb.get("artwork_url", "")
+    artwork = artwork or next((p["artwork_url"] for p in providers if p.get("artwork_url")), "")
+    primary = confirmed[0]["url"] if confirmed else ""
+    if not primary:
+        primary = next((p["url"] for p in providers if p["status"] == "found"), "")
+    if not primary:
+        primary = next((p["url"] for p in providers if p["name"] == "Audible"), "")
+    explanation = {
+        "query": f"{book.get('author','')} — {book['title']}",
+        "sources_tried": tried, "source_won": (confirmed[0]["name"] if confirmed else ""),
+        "base_score": best_conf, "agreement_bonus": 0, "year_bonus": 0,
+        "episode_bonus": 0, "final_confidence": best_conf,
+        "candidate_title": book["title"], "isbn": isbn, "asin": book.get("asin", ""),
+        "notes": notes,
+    }
+    return {
+        "providers": providers, "confirmed": [p["name"] for p in confirmed],
+        "confidence": best_conf, "needs_review": not confirmed,
+        "artwork_url": artwork, "primary_url": primary,
+        "explanation": explanation, "isbn": isbn,
+    }
+
+
+# ---------------- Comics ----------------
+def parse_comic_filename(filename, parent=""):
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    year = _parse_year(stem)
+    series_match = re.search(
+        r"^(.*?)\s*(?:#|no\.?\s*|issue\s*)(\d+(?:\.\d+)?)\b", stem, flags=re.I)
+    volume = 0
+    if not series_match:
+        vol_match = re.search(r"^(.*?)\s*(?:v\.?|vol\.?|volume)\s*(\d+)\b", stem, flags=re.I)
+        if vol_match:
+            series = vol_match.group(1).strip(" -_")
+            volume = int(vol_match.group(2))
+            issue = ""
+            rest = stem[vol_match.end():]
+            num_match = re.search(r"#?(\d+(?:\.\d+)?)", rest)
+            issue = num_match.group(1) if num_match else ""
+        else:
+            series, issue = stem.strip(" -_"), ""
+    else:
+        series, issue = series_match.group(1).strip(" -_"), series_match.group(2)
+    series = re.sub(r"\s+", " ", re.sub(r"[._]+", " ", series)).strip(" -_()")
+    series = re.sub(r"\b(19|20)\d{2}\b.*$", "", series).strip(" -_()")
+    if not series:
+        series = parent
+    return {"series": series, "number": issue, "volume": volume, "year": year}
+
+
+def parse_comicinfo_xml(xml_bytes):
+    info = {}
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return info
+    for node in root:
+        info[node.tag] = (node.text or "").strip()
+    return info
+
+
+def read_comic_metadata(path):
+    ext = os.path.splitext(path)[1].lower()
+    meta = {
+        "filepath": path, "series": "", "number": "", "volume": 0,
+        "issue_title": "", "writer": "", "penciller": "", "publisher": "",
+        "year": 0, "genre": "", "isbn": "", "language": "", "page_count": 0,
+        "format": ext.lstrip(".").upper(),
+    }
+    parent = os.path.basename(os.path.dirname(os.path.abspath(path)))
+    parsed = parse_comic_filename(path, parent)
+    meta.update({
+        "series": parsed["series"], "number": parsed["number"],
+        "volume": parsed["volume"], "year": parsed["year"],
+    })
+
+    if ext in (".cbz", ".epub"):
+        try:
+            with zipfile.ZipFile(path) as archive:
+                names = archive.namelist()
+                if ext == ".cbz":
+                    meta["page_count"] = sum(
+                        1 for n in names
+                        if n.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif")))
+                    comicinfo = next((n for n in names if n.lower().endswith("comicinfo.xml")), "")
+                    if comicinfo:
+                        info = parse_comicinfo_xml(archive.read(comicinfo))
+                        meta["series"] = info.get("Series") or meta["series"]
+                        meta["number"] = info.get("Number") or meta["number"]
+                        try:
+                            meta["volume"] = int(info.get("Volume") or meta["volume"] or 0)
+                        except ValueError:
+                            pass
+                        meta["issue_title"] = info.get("Title", "")
+                        meta["writer"] = info.get("Writer", "")
+                        meta["penciller"] = info.get("Penciller", "")
+                        meta["publisher"] = info.get("Publisher", "")
+                        meta["genre"] = info.get("Genre", "")
+                        meta["language"] = info.get("LanguageISO", "")
+                        meta["isbn"] = re.sub(r"[^0-9Xx]", "", info.get("GTIN", ""))
+                        meta["year"] = _parse_year(
+                            info.get("Year", "") + info.get("Month", "")) or meta["year"]
+                        if info.get("PageCount", "").isdigit():
+                            meta["page_count"] = int(info["PageCount"])
+                else:  # epub: minimal OPF read
+                    container_name = next(
+                        (n for n in names if n.lower().endswith("container.xml")), "")
+                    opf_name = ""
+                    if container_name:
+                        try:
+                            root = ET.fromstring(archive.read(container_name))
+                            for node in root.iter():
+                                if node.tag.lower().endswith("rootfile"):
+                                    opf_name = node.get("full-path", "")
+                                    break
+                        except Exception:
+                            opf_name = ""
+                    if not opf_name:
+                        opf_name = next((n for n in names if n.lower().endswith(".opf")), "")
+                    if opf_name:
+                        try:
+                            root = ET.fromstring(archive.read(opf_name))
+                            ns = {"dc": "http://purl.org/dc/elements/1.1/"}
+                            title = root.findtext(".//dc:title", namespaces=ns)
+                            creator = root.findtext(".//dc:creator", namespaces=ns)
+                            publisher = root.findtext(".//dc:publisher", namespaces=ns)
+                            date = root.findtext(".//dc:date", namespaces=ns)
+                            meta["issue_title"] = (title or "").strip()
+                            meta["writer"] = (creator or "").strip()
+                            meta["publisher"] = (publisher or "").strip()
+                            meta["year"] = _parse_year(date or "")
+                            for ident in root.findall(".//dc:identifier", namespaces=ns):
+                                text = re.sub(r"[^0-9Xx]", "", ident.text or "")
+                                if len(text) in (10, 13):
+                                    meta["isbn"] = text
+                                    break
+                        except Exception:
+                            pass
+                    meta["page_count"] = len([n for n in names if n.lower().endswith((".xhtml", ".html"))])
+        except (OSError, zipfile.BadZipFile):
+            pass
+    elif ext == ".pdf":
+        try:
+            from pypdf import PdfReader  # optional dependency
+            reader = PdfReader(path)
+            meta["page_count"] = len(reader.pages)
+            info = reader.metadata or {}
+            meta["issue_title"] = str(info.get("/Title") or "")
+            meta["writer"] = str(info.get("/Author") or "")
+        except Exception:
+            pass
+
+    if not meta["series"]:
+        meta["series"] = parent
+    try:
+        meta["file_size"] = os.path.getsize(path)
+    except OSError:
+        meta["file_size"] = 0
+    return meta
+
+
+def parse_comicvine_issues(payload):
+    out = []
+    for item in (payload or {}).get("results") or []:
+        volume = item.get("volume") or {}
+        out.append({
+            "title": item.get("name", ""), "series": volume.get("name", ""),
+            "number": str(item.get("issue_number", "")),
+            "publisher": (item.get("publisher") or {}).get("name", ""),
+            "year": _parse_year(item.get("cover_date", "") or item.get("store_date", "")),
+            "url": item.get("site_detail_url", ""),
+            "external_id": str(item.get("id", "")),
+            "artwork_url": (item.get("image") or {}).get("original_url", ""),
+        })
+    return out
+
+
+def comicvine_search(series, number, api_key):
+    if not api_key:
+        return []
+    cache_key = f"{normalise_title(series)}|{number}"
+    cached = lookup_cache("comicvine", cache_key, ttl=86400 * 7)
+    if cached is not None:
+        return cached
+    payload = http_json(
+        "https://comicvine.gamespot.com/api/issues/",
+        params={"api_key": api_key, "format": "json",
+                "filter": f"name:{series}", "resources": "issue", "limit": 5},
+        headers={"User-Agent": "StreamCheck/2.0"},
+    )
+    results = parse_comicvine_issues(payload)
+    lookup_cache_set("comicvine", cache_key, results)
+    return results
+
+
+def match_comic(meta, cfg):
+    threshold = int(cfg.get("review_threshold", 70) or 70)
+    region = (cfg.get("region") or "GB").upper()
+    providers, tried, notes = [], [], []
+    isbn = meta.get("isbn", "")
+    query_title = " ".join(x for x in [
+        meta.get("series", ""),
+        (("#" + meta["number"]) if meta.get("number") else ""),
+        meta.get("issue_title", ""),
+    ] if x).strip()
+
+    def add(name, url, status, confidence=None, external_id="", artwork=""):
+        providers.append({
+            "name": name, "url": url or "", "status": status,
+            "confidence": confidence, "external_id": external_id,
+            "artwork_url": artwork, "preview_url": "",
+            "matched_title": query_title, "matched_artist": meta.get("publisher", ""),
+        })
+
+    # Bibliographic cross-checks give us ISBNs for Amazon/Kindle product links.
+    google_hits = []
+    if cfg.get("check_google_books", True):
+        tried.append("Google Books")
+        google_hits = google_books_search(query_title, meta.get("writer", ""), isbn)
+    best_gb, best_gb_score = None, -1
+    for cand in google_hits:
+        s = score_book_candidate(
+            " ".join(x for x in [meta.get("series", ""), meta.get("issue_title", "")] if x),
+            meta.get("writer", ""), meta.get("year"), cand)
+        if cand.get("isbn13") and s >= 70:
+            isbn = isbn or cand["isbn13"]
+        if s > best_gb_score:
+            best_gb, best_gb_score = cand, s
+
+    if cfg.get("check_kindle_comics", True):
+        tried.append("Kindle / comiXology")
+        if isbn:
+            add("Kindle / comiXology", amazon_product_url(isbn, region), "link",
+                None, re.sub(r"[^0-9Xx]", "", isbn))
+        else:
+            add("Kindle / comiXology",
+                search_url("https://" + AMAZON_DOMAINS.get(region, "amazon.co.uk") + "/s?k={q}+comixology",
+                           query_title),
+                "search_link")
+    if cfg.get("check_google_play_books", True):
+        tried.append("Google Play Books")
+        if best_gb and best_gb_score >= 60:
+            link = best_gb.get("info_url") or best_gb.get("url", "")
+            add("Google Play Books", link, "found", best_gb_score,
+                best_gb.get("external_id", ""), best_gb.get("artwork_url", ""))
+        else:
+            add("Google Play Books",
+                search_url("https://play.google.com/store/search?q={q}&c=books", query_title),
+                "search_link")
+    if cfg.get("check_kobo_comics", True):
+        tried.append("Kobo")
+        add("Kobo", search_url("https://www.kobo.com/search?query={q}", query_title), "search_link")
+    if cfg.get("comicvine_key"):
+        tried.append("ComicVine")
+        hits = comicvine_search(meta.get("series", ""), meta.get("number", ""), cfg["comicvine_key"])
+        exact = next((h for h in hits if str(h.get("number")) == str(meta.get("number", ""))), None)
+        if exact:
+            add("ComicVine", exact["url"], "found", 90, exact["external_id"], exact.get("artwork_url", ""))
+
+    confirmed = [p for p in providers if p["status"] == "found" and (p["confidence"] or 0) >= threshold]
+    best_conf = max([p["confidence"] or 0 for p in confirmed], default=0)
+    artwork = (best_gb.get("artwork_url", "") if best_gb and best_gb_score >= 60 else "")
+    artwork = artwork or next((p["artwork_url"] for p in providers if p.get("artwork_url")), "")
+    primary = next((p["url"] for p in providers if p["status"] == "found"), "")
+    explanation = {
+        "query": query_title, "sources_tried": tried,
+        "source_won": confirmed[0]["name"] if confirmed else "",
+        "base_score": best_conf, "agreement_bonus": 0, "year_bonus": 0,
+        "episode_bonus": 0, "final_confidence": best_conf,
+        "candidate_title": query_title, "isbn": isbn, "notes": notes,
+    }
+    return {
+        "providers": providers, "confirmed": [p["name"] for p in confirmed],
+        "confidence": best_conf, "needs_review": not confirmed,
+        "artwork_url": artwork, "primary_url": primary,
+        "explanation": explanation, "isbn": isbn,
+    }
+
+
+def _provider_fingerprint(cfg, kind):
+    keys = {
+        "music": ["use_spotify", "use_youtube_music", "use_deezer",
+                  "use_apple_music", "use_musicbrainz", "spotify_market", "region"],
+        "audiobook": ["check_audible", "check_spotify_audiobooks", "check_apple_books",
+                      "check_google_books", "check_kindle", "check_kobo", "region"],
+        "comic": ["check_kindle_comics", "check_google_play_books", "check_kobo_comics",
+                  "check_google_books", "region"],
+    }.get(kind, [])
+    parts = [str(cfg.get(k, "")) for k in keys]
+    parts.append("spotify" if cfg.get("spotify_client_id") else "nospotify")
+    parts.append("ytapi" if cfg.get("youtube_api_key") else "noytapi")
+    parts.append("cv" if cfg.get("comicvine_key") else "nocv")
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _change_for(previous_names, names, cached):
+    if previous_names is None:
+        return "New this scan", True
+    previous = set(previous_names or [])
+    current = set(names or [])
+    parts = []
+    if sorted(current - previous):
+        parts.append("Added: " + ", ".join(sorted(current - previous)))
+    if sorted(previous - current):
+        parts.append("Lost: " + ", ".join(sorted(previous - current)))
+    return "; ".join(parts), False
+
+
+def _base_library_row(filepath):
+    now = datetime.now().isoformat(timespec="seconds")
+    return {
+        "filepath": filepath, "title": "", "matched": "", "type": "Music",
+        "providers": "", "provider_names": [], "streaming_names": [],
+        "rent_buy_names": [], "on_streaming": False, "url": "",
+        "service_links": {}, "region": "GB", "overview": "",
+        "poster_path": "", "artwork_url": "", "year": "", "rating": 0,
+        "genres": [], "resolution": "", "codec": "", "season": None,
+        "episodes": [], "tmdb_id": None, "match_confidence": 0,
+        "needs_review": False, "runtime": 0, "certification": "",
+        "director": "", "trailer_key": "", "collection": "",
+        "file_size": 0, "watched": False, "play_count": 0, "last_watched": "",
+        "server_item_id": "", "server_type": "",
+        "first_seen": now, "last_seen": now, "change": "", "is_new": True,
+        "cached": False, "source": "", "match_explanation": {},
+        "duplicate": False, "duplicate_count": 1, "duplicate_best": True,
+    }
+
+
+def build_music_row(local, match, cfg, previous=None, cached=False):
+    row = _base_library_row(local["filepath"])
+    confirmed = match["confirmed"]
+    providers = match["providers"]
+    region = (cfg.get("spotify_market") or cfg.get("region") or "GB").upper()
+    codec_label = local.get("audio_format", "")
+    if local.get("bitrate"):
+        codec_label = f"{codec_label} {round(local['bitrate'] / 1000)} kbps".strip()
+    now = datetime.now().isoformat(timespec="seconds")
+    previous_names = previous.get("provider_names") if previous else None
+    change, is_new = _change_for(previous_names, confirmed, cached)
+    row.update({
+        "title": local.get("title", ""), "matched": local.get("title", ""),
+        "type": "Music",
+        "providers": (", ".join(confirmed) if confirmed
+                      else "Not found on checked services"),
+        "provider_names": confirmed, "streaming_names": confirmed,
+        "on_streaming": bool(confirmed), "url": match["primary_url"],
+        "service_links": {p["name"]: p["url"] for p in providers if p.get("url")},
+        "region": region,
+        "overview": " · ".join(x for x in [
+            local.get("album", ""), str(local.get("year") or "")] if x),
+        "artwork_url": match["artwork_url"], "preview_url": match["preview_url"],
+        "year": str(local.get("year") or ""), "genres": [local["genre"]] if local.get("genre") else [],
+        "codec": codec_label, "match_confidence": match["confidence"],
+        "needs_review": match["needs_review"], "runtime": round((local.get("duration_sec") or 0) / 60),
+        "duration_sec": int(local.get("duration_sec") or 0),
+        "director": local.get("composer", ""),
+        "collection": local.get("album", ""),
+        "file_size": int(local.get("file_size") or 0),
+        "artist": local.get("artist", ""), "album": local.get("album", ""),
+        "album_artist": local.get("album_artist", ""), "composer": local.get("composer", ""),
+        "track_no": int(local.get("track_no") or 0), "disc_no": int(local.get("disc_no") or 0),
+        "genre": local.get("genre", ""), "genre_name": local.get("genre", ""),
+        "isrc": local.get("isrc", ""), "bitrate": int(local.get("bitrate") or 0),
+        "audio_format": local.get("audio_format", ""),
+        "music_providers": providers, "musicbrainz_id": match["explanation"].get("musicbrainz_id", ""),
+        "match_explanation": match["explanation"],
+        "first_seen": previous.get("first_seen", now) if previous else now,
+        "last_seen": now, "change": change, "is_new": is_new, "cached": cached,
+    })
+    return row
+
+
+def build_audiobook_row(book, match, cfg, previous=None, cached=False):
+    row = _base_library_row(book["filepath"])
+    confirmed = match["confirmed"]
+    providers = match["providers"]
+    now = datetime.now().isoformat(timespec="seconds")
+    previous_names = previous.get("provider_names") if previous else None
+    change, is_new = _change_for(previous_names, confirmed, cached)
+    formats = sorted({(m.get("audio_format") or "") for m in book.get("metas", []) if m.get("audio_format")})
+    series_label = " ".join(x for x in [book.get("series", ""),
+                                        (("#" + str(book["series_index"])) if book.get("series_index") else "")]
+                            ).strip()
+    row.update({
+        "title": book["title"], "matched": book["title"], "type": "Audiobook",
+        "providers": (", ".join(confirmed) if confirmed
+                      else "Search links available — not confirmed"),
+        "provider_names": confirmed, "streaming_names": confirmed,
+        "on_streaming": bool(confirmed), "url": match["primary_url"],
+        "service_links": {p["name"]: p["url"] for p in providers if p.get("url")},
+        "region": (cfg.get("region") or "GB").upper(),
+        "overview": book.get("description", ""),
+        "artwork_url": match["artwork_url"],
+        "year": str(book.get("year") or ""),
+        "codec": ", ".join(formats), "match_confidence": match["confidence"],
+        "needs_review": match["needs_review"],
+        "runtime": round((book.get("duration_sec") or 0) / 60),
+        "duration_sec": int(book.get("duration_sec") or 0),
+        "director": book.get("narrator", ""), "collection": series_label,
+        "file_size": int(book.get("file_size") or 0),
+        "author": book.get("author", ""), "artist": book.get("author", ""),
+        "narrator": book.get("narrator", ""), "series": book.get("series", ""),
+        "series_index": str(book.get("series_index", "")),
+        "publisher": book.get("publisher", ""),
+        "isbn": match.get("isbn", book.get("isbn", "")), "asin": book.get("asin", ""),
+        "chapters": int(book.get("chapters") or 0),
+        "book_files": book.get("files", []),
+        "chapter_gaps": chapter_gaps(book),
+        "album": book["title"],
+        "audio_providers": providers, "providers_list": providers,
+        "match_explanation": match["explanation"],
+        "first_seen": previous.get("first_seen", now) if previous else now,
+        "last_seen": now, "change": change, "is_new": is_new, "cached": cached,
+    })
+    return row
+
+
+def build_comic_row(meta, match, cfg, previous=None, cached=False):
+    row = _base_library_row(meta["filepath"])
+    confirmed = match["confirmed"]
+    providers = match["providers"]
+    title_label = meta.get("series", "Unknown series")
+    if meta.get("number"):
+        title_label += f" #{meta['number']}"
+    if meta.get("issue_title"):
+        title_label += f" — {meta['issue_title']}"
+    now = datetime.now().isoformat(timespec="seconds")
+    previous_names = previous.get("provider_names") if previous else None
+    change, is_new = _change_for(previous_names, confirmed, cached)
+    row.update({
+        "title": title_label, "matched": title_label, "type": "Comic",
+        "providers": (", ".join(confirmed) if confirmed
+                      else "Search links available — not confirmed"),
+        "provider_names": confirmed, "streaming_names": confirmed,
+        "on_streaming": bool(confirmed), "url": match["primary_url"],
+        "service_links": {p["name"]: p["url"] for p in providers if p.get("url")},
+        "region": (cfg.get("region") or "GB").upper(),
+        "artwork_url": match["artwork_url"],
+        "year": str(meta.get("year") or ""),
+        "genres": [meta["genre"]] if meta.get("genre") else [],
+        "codec": meta.get("format", ""), "match_confidence": match["confidence"],
+        "needs_review": match["needs_review"],
+        "file_size": int(meta.get("file_size") or 0),
+        "series": meta.get("series", ""), "number": str(meta.get("number", "")),
+        "volume": int(meta.get("volume") or 0),
+        "issue_title": meta.get("issue_title", ""),
+        "writer": meta.get("writer", ""), "artist": meta.get("writer", ""),
+        "penciller": meta.get("penciller", ""), "publisher": meta.get("publisher", ""),
+        "isbn": match.get("isbn", meta.get("isbn", "")),
+        "page_count": int(meta.get("page_count") or 0),
+        "language": meta.get("language", ""),
+        "comic_providers": providers, "providers_list": providers,
+        "match_explanation": match["explanation"],
+        "first_seen": previous.get("first_seen", now) if previous else now,
+        "last_seen": now, "change": change, "is_new": is_new, "cached": cached,
+    })
+    return row
+
+
+_FORMAT_RANK = {"FLAC": 6, "ALAC": 6, "WAV": 6, "M4B": 5, "AAC": 4, "OGG": 4,
+                "OPUS": 4, "MP3": 3, "WMA": 2}
+
+
+def _mark_library_duplicates(rows, kind):
+    groups = {}
+    for row in rows:
+        if kind == "music":
+            if row.get("isrc"):
+                key = ("isrc", row["isrc"])
+            else:
+                key = ("track", normalise_title(row.get("artist", "")),
+                       normalise_title(row.get("title", "")))
+        elif kind == "audiobook":
+            if row.get("asin"):
+                key = ("asin", row["asin"])
+            elif row.get("isbn"):
+                key = ("isbn", row["isbn"])
+            else:
+                key = ("book", normalise_title(row.get("author", "")),
+                       normalise_title(row.get("title", "")))
+        else:
+            if row.get("isbn"):
+                key = ("isbn", row["isbn"])
+            else:
+                key = ("issue", normalise_title(row.get("series", "")),
+                       str(row.get("number", "")), int(row.get("volume") or 0))
+        groups.setdefault(key, []).append(row)
+
+    def best_of(group):
+        if kind == "music":
+            return max(group, key=lambda r: (
+                _FORMAT_RANK.get(str(r.get("audio_format", "")).upper(), 0),
+                int(r.get("bitrate") or 0), int(r.get("file_size") or 0)))
+        if kind == "audiobook":
+            return max(group, key=lambda r: (
+                int(r.get("duration_sec") or 0), int(r.get("chapters") or 0),
+                int(r.get("file_size") or 0)))
+        return max(group, key=lambda r: (
+            int(r.get("page_count") or 0), int(r.get("file_size") or 0)))
+
+    for group in groups.values():
+        is_dup = len(group) > 1
+        best = best_of(group) if is_dup else None
+        for row in group:
+            row["duplicate"] = is_dup
+            row["duplicate_count"] = len(group)
+            row["duplicate_best"] = (row is best) if is_dup else True
+
+
+def _library_signature(paths):
+    parts = []
+    for path in paths:
+        try:
+            stat = os.stat(path)
+            parts.append(f"{path}:{stat.st_size}:{stat.st_mtime_ns}")
+        except OSError:
+            parts.append(f"{path}:missing")
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def _load_library_cache(kind):
+    path = cache_path_for_kind(kind)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_library_cache(kind):
+    try:
+        core._atomic_write_json(cache_path_for_kind(kind), cache_for_kind(kind))
+    except OSError as exc:  # a locked cache file must not fail a completed scan
+        add_error(f"Could not save {kind} cache: {exc}")
+
+
+def process_music_file(path, cfg):
+    if engine.cancel_event.is_set():
+        return None
+    fingerprint = _provider_fingerprint(cfg, "music")
+    signature = engine._file_signature(path)
+    cache = MUSIC_CACHE
+    entry = cache.get(path)
+    previous = entry.get("row") if isinstance(entry, dict) else None
+    reusable = (
+        isinstance(entry, dict) and entry.get("version") == MUSIC_CACHE_VERSION
+        and entry.get("signature") == signature
+        and entry.get("fingerprint") == fingerprint
+        and isinstance(previous, dict)
+    )
+    if reusable:
+        row = dict(previous)
+        row.update({"cached": True, "is_new": False})
+        return row
+    local = read_audio_metadata(path)
+    match = match_music_track(local, cfg)
+    row = build_music_row(local, match, cfg, previous if isinstance(previous, dict) else None)
+    if signature is not None:
+        cache[path] = {
+            "version": MUSIC_CACHE_VERSION, "signature": signature,
+            "fingerprint": fingerprint, "row": row,
+        }
+    return row
+
+
+def process_audiobook_book(book, cfg):
+    if engine.cancel_event.is_set():
+        return None
+    fingerprint = _provider_fingerprint(cfg, "audiobook")
+    signature = _library_signature(book["files"])
+    cache = AUDIOBOOK_CACHE
+    key = book["filepath"]
+    entry = cache.get(key)
+    previous = entry.get("row") if isinstance(entry, dict) else None
+    reusable = (
+        isinstance(entry, dict) and entry.get("version") == MUSIC_CACHE_VERSION
+        and entry.get("signature") == signature
+        and entry.get("fingerprint") == fingerprint
+        and isinstance(previous, dict)
+    )
+    if reusable:
+        row = dict(previous)
+        row.update({"cached": True, "is_new": False})
+        return row
+    match = match_audiobook(book, cfg)
+    row = build_audiobook_row(book, match, cfg, previous if isinstance(previous, dict) else None)
+    cache[key] = {
+        "version": MUSIC_CACHE_VERSION, "signature": signature,
+        "fingerprint": fingerprint, "row": row,
+    }
+    return row
+
+
+def process_comic_file(path, cfg):
+    if engine.cancel_event.is_set():
+        return None
+    fingerprint = _provider_fingerprint(cfg, "comic")
+    signature = engine._file_signature(path)
+    cache = COMIC_CACHE
+    entry = cache.get(path)
+    previous = entry.get("row") if isinstance(entry, dict) else None
+    reusable = (
+        isinstance(entry, dict) and entry.get("version") == MUSIC_CACHE_VERSION
+        and entry.get("signature") == signature
+        and entry.get("fingerprint") == fingerprint
+        and isinstance(previous, dict)
+    )
+    if reusable:
+        row = dict(previous)
+        row.update({"cached": True, "is_new": False})
+        return row
+    meta = read_comic_metadata(path)
+    match = match_comic(meta, cfg)
+    row = build_comic_row(meta, match, cfg, previous if isinstance(previous, dict) else None)
+    if signature is not None:
+        cache[path] = {
+            "version": MUSIC_CACHE_VERSION, "signature": signature,
+            "fingerprint": fingerprint, "row": row,
+        }
+    return row
+
+
+def collect_server_audio(cfg):
+    engine.server_config = cfg.get("server", {}) or {}
+    source = cfg.get("source", "Folder")
+    files = []
+    if source == "Plex":
+        base = engine.server_config.get("plex_url", "").rstrip("/")
+        token = engine.server_config.get("plex_token", "").strip()
+        if not base or not token:
+            raise ValueError("Set the Plex URL and token in Server settings.")
+        headers = {"X-Plex-Token": token, "Accept": "application/json"}
+        response = engine._request_with_retry(f"{base}/library/sections", headers=headers)
+        response.raise_for_status()
+        wanted = engine.server_config.get("plex_section", "").strip().lower()
+        for section in response.json().get("MediaContainer", {}).get("Directory", []):
+            if section.get("type") not in ("artist", "album", "track"):
+                continue
+            if wanted and wanted not in section.get("title", "").lower():
+                continue
+            key = section.get("key")
+            if not key:
+                continue
+            listing = engine._request_with_retry(
+                f"{base}/library/sections/{key}/all?type=10", headers=headers)
+            listing.raise_for_status()
+            for item in listing.json().get("MediaContainer", {}).get("Metadata", []):
+                for media in item.get("Media", []):
+                    for part in media.get("Part", []):
+                        path = part.get("file")
+                        if path and os.path.splitext(path)[1].lower() in AUDIO_EXTENSIONS:
+                            files.append(path)
+    elif source == "Jellyfin":
+        base = engine.server_config.get("jellyfin_url", "").rstrip("/")
+        token = engine.server_config.get("jellyfin_token", "").strip()
+        if not base or not token:
+            raise ValueError("Set the Jellyfin URL and API key in Server settings.")
+        response = engine._request_with_retry(
+            f"{base}/Items",
+            params={"api_key": token, "Recursive": "true",
+                    "IncludeItemTypes": "Audio,AudioBook", "Fields": "Path"},
+        )
+        response.raise_for_status()
+        for item in response.json().get("Items", []):
+            path = item.get("Path")
+            if path and os.path.splitext(path)[1].lower() in AUDIO_EXTENSIONS:
+                files.append(path)
+    return sorted(set(files))
+
+
+def collect_library_files(cfg, kind):
+    keywords = [
+        word.strip().lower()
+        for word in cfg.get("exclude_keywords", core.DEFAULT_EXCLUSIONS).split(",")
+        if word.strip()
+    ]
+    source = cfg.get("source", "Folder")
+    if kind in ("music", "audiobook") and source in ("Plex", "Jellyfin"):
+        try:
+            return collect_server_audio(cfg)
+        except Exception as exc:
+            raise ValueError(f"Server scan failed ({exc}). Use Folder source for this library.")
+    if kind == "comic" and source in ("Plex", "Jellyfin"):
+        raise ValueError("Comic libraries use the Folder source.")
+    extensions = COMIC_EXTENSIONS if kind == "comic" else AUDIO_EXTENSIONS
+    folder = cfg.get("folder", "")
+    files = []
+    for root, _dirs, names in os.walk(folder):
+        for name in names:
+            path = os.path.join(root, name)
+            if os.path.splitext(name)[1].lower() in extensions:
+                folded = path.lower()
+                if not any(word in folded for word in keywords):
+                    files.append(path)
+    return sorted(files)
+
+
+def scan_library_worker(kind, cfg):
+    with STATE_LOCK:
+        STATE.update(
+            scanning=True, paused=False, current=0, total=0, filename="",
+            message=f"Scanning {kind} library...", started=datetime.now().isoformat(timespec="seconds"),
+            finished=None, errors=[], source=cfg.get("source", "Folder"),
+            services=[], results=0, library_kind=kind,
+        )
+    publish_state()
+    PAUSE_EVENT.set()
+    engine.cancel_event.clear()
+    CURRENT_CFG["cfg"] = cfg
+    cache = cache_for_kind(kind)
+    cache.clear()
+    cache.update(_load_library_cache(kind))
+    workers = max(1, min(8, int(cfg.get("workers", 4) or 4)))
+    try:
+        if bool(cfg.get("offline", False)):
+            items = sorted(cache.keys())
+            rows = []
+            for key in items:
+                entry = cache.get(key) or {}
+                raw = entry.get("row")
+                if isinstance(raw, dict):
+                    row = dict(raw)
+                    row.update({"cached": True, "is_new": False})
+                    rows.append(row)
+            _mark_library_duplicates(rows, kind)
+            set_rows_for_kind(kind, rows)
+            with STATE_LOCK:
+                STATE.update(current=len(rows), total=len(rows), results=len(rows),
+                             message=f"Loaded {len(rows)} cached {kind} title(s) (offline)")
+            return
+
+        files = collect_library_files(cfg, kind)
+        units = None
+        if kind == "audiobook":
+            metas = [read_audio_metadata(p) for p in files]
+            units = group_audiobooks(metas, cfg.get("folder", ""))
+        else:
+            units = files
+        with STATE_LOCK:
+            STATE.update(total=len(units), message=f"Processing {len(units)} {kind} item(s)")
+        publish_state()
+        rows = []
+
+        def submit(pool, unit):
+            if kind == "music":
+                return pool.submit(process_music_file, unit, cfg)
+            if kind == "audiobook":
+                return pool.submit(process_audiobook_book, unit, cfg)
+            return pool.submit(process_comic_file, unit, cfg)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {submit(pool, unit): unit for unit in units}
+            for future in as_completed(futures):
+                unit = futures[future]
+                label = unit["filepath"] if isinstance(unit, dict) else unit
+                PAUSE_EVENT.wait()
+                if engine.cancel_event.is_set():
+                    break
+                try:
+                    row = future.result()
+                    if row:
+                        rows.append(row)
+                except Exception as exc:
+                    add_error(f"{os.path.basename(str(label))}: {exc}")
+                with STATE_LOCK:
+                    STATE["current"] += 1
+                    STATE["filename"] = os.path.basename(str(label))
+                    STATE["results"] = len(rows)
+                publish_state()
+
+        _mark_library_duplicates(rows, kind)
+        set_rows_for_kind(kind, rows)
+        _save_library_cache(kind)
+        with STATE_LOCK:
+            STATE["message"] = f"Done — {len(rows)} {kind} title(s)"
+    except Exception as exc:
+        add_error(f"{kind} scan failed: {exc}")
+        with STATE_LOCK:
+            STATE["message"] = f"{kind} scan failed: {exc}"
+    finally:
+        with STATE_LOCK:
+            STATE["scanning"] = False
+            STATE["paused"] = False
+            STATE["finished"] = datetime.now().isoformat(timespec="seconds")
+        publish_state()
+
+
+# ---------------------------------------------------------------------------
+# Scanning
+# ---------------------------------------------------------------------------
+def collect_files(cfg):
+    source = cfg.get("source", "Folder")
+    keywords = [
+        word.strip().lower()
+        for word in cfg.get("exclude_keywords", core.DEFAULT_EXCLUSIONS).split(",")
+        if word.strip()
+    ]
+    engine.server_config = cfg.get("server", {})
+    if source == "Plex":
+        return engine.collect_plex_files(keywords)
+    if source == "Jellyfin":
+        return engine.collect_jellyfin_files(keywords)
+    folder = cfg.get("folder", "")
+    files = []
+    for root, _dirs, names in os.walk(folder):
+        for name in names:
+            path = os.path.join(root, name)
+            if os.path.splitext(name)[1].lower() in core.VIDEO_EXTENSIONS:
+                folded = path.lower()
+                if not any(word in folded for word in keywords):
+                    files.append(path)
+    return sorted(files)
+
+
+def scan_worker(cfg):
+    kind = normalise_kind(cfg)
+    if kind != "video":
+        scan_library_worker(kind, cfg)
+        return
+    with STATE_LOCK:
+        STATE.update(
+            scanning=True, paused=False, current=0, total=0, filename="",
+            message="Scanning...", started=datetime.now().isoformat(timespec="seconds"),
+            finished=None, errors=[], source=cfg.get("source", "Folder"),
+            services=[], results=0, library_kind=kind,
+        )
+    publish_state()
+    PAUSE_EVENT.set()
+    engine.cancel_event.clear()
+    CURRENT_CFG["cfg"] = cfg
+    engine.scan_cache = load_cache()
+    engine.search_cache = {}
+    engine.provider_cache = {}
+    engine.detail_cache = {}
+    engine.server_item_ids = {}
+    engine.server_watched = {}
+    engine.server_guids = {}
+    engine.auth_error_shown = False
+    engine.enrich_details = bool(cfg.get("enrich_details", True))
+    with NEGATIVE_LOCK:
+        NEGATIVE_CACHE.clear()
+
+    try:
+        offline = bool(cfg.get("offline", False))
+        if offline:
+            files = sorted(engine.scan_cache.keys())
+        else:
+            files = collect_files(cfg)
+            try:
+                if not engine.validate_api_key(cfg.get("api_key", "")):
+                    with STATE_LOCK:
+                        STATE["message"] = "TMDb rejected the API key."
+                    publish_state()
+                    return
+            except requests.RequestException as exc:
+                with STATE_LOCK:
+                    STATE["message"] = f"Connection error: {exc}"
+                publish_state()
+                return
+
+        with STATE_LOCK:
+            STATE.update(total=len(files), message=f"Processing {len(files)} file(s)")
+        publish_state()
+        rows = []
+        workers = max(1, min(8, int(cfg.get("workers", 4) or 4)))
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(
+                    engine._process_file, path, index, len(files),
+                    cfg.get("api_key", ""), (cfg.get("region") or "GB").upper(),
+                    offline, cfg.get("source", "Folder"),
+                ): path
+                for index, path in enumerate(files, start=1)
+            }
+            for future in as_completed(futures):
+                path = futures[future]
+                PAUSE_EVENT.wait()           # pause gate
+                if engine.cancel_event.is_set():
+                    break
+                try:
+                    row = future.result()
+                    if row:
+                        explanation = EXPLANATIONS.get(path)
+                        if explanation:
+                            row["match_explanation"] = explanation
+                            entry = engine.scan_cache.get(path)
+                            if isinstance(entry, dict) and isinstance(entry.get("row"), dict):
+                                entry["row"]["match_explanation"] = explanation
+                        rows.append(row)
+                except Exception as exc:
+                    add_error(f"{os.path.basename(path)}: {exc}")
+                    title, media_type, _year = engine.clean_media_filename(
+                        os.path.basename(path)
+                    )
+                    rows.append(engine._make_row(
+                        path, title, media_type, None,
+                        engine._empty_provider_info(f"Error: {exc}", cfg.get("region", "GB")),
+                        region=cfg.get("region", "GB"),
+                    ))
+                with STATE_LOCK:
+                    STATE["current"] += 1
+                    STATE["filename"] = os.path.basename(path)
+                    STATE["results"] = len(rows)
+                publish_state()
+
+        engine.all_results = rows
+        engine._mark_duplicates()
+        try:
+            core._atomic_write_json(core.CACHE_PATH, engine.scan_cache)
+        except OSError as exc:  # a locked cache file must not fail a completed scan
+            add_error(f"Could not save scan cache: {exc}")
+        with STATE_LOCK:
+            STATE["message"] = f"Done — {len(rows)} title(s)"
+    except Exception as exc:
+        add_error(f"Scan failed: {exc}")
+        with STATE_LOCK:
+            STATE["message"] = f"Scan failed: {exc}"
+    finally:
+        with STATE_LOCK:
+            STATE["scanning"] = False
+            STATE["paused"] = False
+            STATE["finished"] = datetime.now().isoformat(timespec="seconds")
+        publish_state()
+
+
+def restore_cached_results():
+    rows = []
+    for path, entry in engine.scan_cache.items():
+        raw = entry.get("row")
+        if not isinstance(raw, dict):
+            continue
+        title, media_type, _year = engine.clean_media_filename(os.path.basename(path))
+        row = engine._normalise_cached_row(
+            dict(raw), path, title, media_type, entry.get("region", "GB")
+        )
+        row["cached"] = True
+        row["is_new"] = False
+        row["change"] = raw.get("change", "")
+        engine._refresh_service_links(row)
+        rows.append(row)
+    engine.all_results = rows
+    engine._mark_duplicates()
+    for kind in ("music", "audiobook", "comic"):
+        cache = cache_for_kind(kind)
+        cache.clear()
+        cache.update(_load_library_cache(kind))
+        kind_rows = []
+        for _path, entry in cache.items():
+            raw = entry.get("row") if isinstance(entry, dict) else None
+            if isinstance(raw, dict):
+                row = dict(raw)
+                row.update({"cached": True, "is_new": False})
+                kind_rows.append(row)
+        _mark_library_duplicates(kind_rows, kind)
+        set_rows_for_kind(kind, kind_rows)
+    with STATE_LOCK:
+        STATE["results"] = len(rows)
+        STATE["services"] = all_services()
+
+
+# ---------------------------------------------------------------------------
+# Analysis
+# ---------------------------------------------------------------------------
+def requested_kind():
+    kind = (request.args.get("library") or "").lower()
+    return kind if kind in LIBRARY_KINDS else "video"
+
+
+def filtered_rows(kind=None):
+    rows = rows_for_kind(kind or requested_kind())
+    q = request.args
+    search = (q.get("search") or "").strip().lower()
+    kind = q.get("type") or core.ALL_TYPES
+    service = q.get("service") or core.ALL_SERVICES
+    streaming = q.get("streaming")
+    review = q.get("review")
+    dup = q.get("duplicates")
+    if search:
+        rows = [r for r in rows if search in " ".join(
+            str(r.get(k, "")) for k in
+            ("title", "matched", "providers", "filepath", "genres", "resolution", "codec",
+             "artist", "album", "author", "narrator", "series", "writer", "publisher",
+             "genre", "isrc", "isbn")
+        ).lower()]
+    if kind != core.ALL_TYPES:
+        rows = [r for r in rows if r.get("type") == kind]
+    if service != core.ALL_SERVICES:
+        rows = [r for r in rows if service in r.get("provider_names", [])]
+    if streaming == "1":
+        rows = [r for r in rows if r.get("on_streaming")]
+    if streaming == "0":
+        rows = [r for r in rows if not r.get("on_streaming")]
+    if review == "1":
+        rows = [r for r in rows if r.get("needs_review")]
+    if dup == "1":
+        rows = [r for r in rows if r.get("duplicate")]
+    return rows
+
+
+def all_services(rows=None):
+    names = set()
+    for row in (rows if rows is not None else engine.all_results):
+        names.update(row.get("provider_names", []))
+    return sorted(names)
+
+
+def optimizer_data(cfg, rows=None):
+    if rows is None:
+        rows = rows_for_kind(normalise_kind(cfg)) if cfg.get("library_kind") else engine.all_results
+    services = {}
+    for index, row in enumerate(rows):
+        for name in set(row.get("streaming_names", [])):
+            services.setdefault(name, set()).add(index)
+    streaming = sum(1 for r in rows if r.get("streaming_names"))
+    denom = streaming or 1
+    prices = cfg.get("service_prices", {})
+    currency = cfg.get("currency", "£")
+    budget = cfg.get("budget")
+    try:
+        budget = float(budget) if budget not in ("", None) else None
+    except (TypeError, ValueError):
+        budget = None
+    must = [s for s in cfg.get("must_keep_services", []) if s in services]
+    max_services = int(cfg.get("optimizer_max_services", 6) or 6)
+
+    picks = list(must)
+    uncovered = {i for i, r in enumerate(rows) if r.get("streaming_names")}
+    for name in picks:
+        uncovered -= services[name]
+    remaining = budget
+    if remaining is not None:
+        remaining -= sum(float(prices.get(s, 0) or 0) for s in picks)
+    while len(picks) < max_services and uncovered:
+        best, best_score = None, None
+        for name in services:
+            if name in picks:
+                continue
+            gain = len(services[name] & uncovered)
+            if not gain:
+                continue
+            price = float(prices.get(name, 0) or 0)
+            if remaining is not None and price > remaining + 1e-9:
+                continue
+            score = (gain / price) if price > 0 else float("inf")
+            if best_score is None or (gain, score) > best_score:
+                best, best_score = name, (gain, score)
+        if not best:
+            break
+        picks.append(best)
+        uncovered -= services[best]
+        if remaining is not None:
+            remaining -= float(prices.get(best, 0) or 0)
+
+    covered = set()
+    incremental = []
+    for name in picks:
+        incremental.append({
+            "name": name, "gain": len(services[name] - covered),
+            "price": float(prices.get(name, 0) or 0),
+        })
+        covered |= services[name]
+    cancel = []
+    for name in picks:
+        others = set()
+        for other in picks:
+            if other != name:
+                others |= services[other]
+        cancel.append({
+            "name": name, "exclusive": len(services[name] - others),
+            "price": float(prices.get(name, 0) or 0),
+        })
+    ranking = []
+    for name, idxs in sorted(services.items(), key=lambda kv: -len(kv[1])):
+        price = float(prices.get(name, 0) or 0)
+        ranking.append({
+            "name": name, "count": len(idxs), "percent": len(idxs) / denom * 100,
+            "price": price, "cost_per": price / len(idxs) if idxs else 0,
+        })
+    covered_count = streaming - len(uncovered)
+    return {
+        "services": ranking, "picks": incremental, "cancel": cancel,
+        "currency": currency, "budget": budget, "must": must,
+        "streaming": streaming, "covered": covered_count,
+        "percent": covered_count / denom * 100,
+        "cost": sum(p["price"] for p in incremental),
+    }
+
+
+def shows_data():
+    groups = {}
+    for row in engine.all_results:
+        title = (row.get("matched") or row.get("title") or "").strip() or os.path.basename(row["filepath"])
+        key = (row.get("type", ""), title.lower())
+        group = groups.setdefault(key, {
+            "title": title, "type": row.get("type", ""), "rows": [],
+            "tmdb_id": row.get("tmdb_id"), "seasons": set(), "episodes": set(),
+            "providers": set(), "streaming": False,
+        })
+        group["rows"].append(row)
+        if row.get("season") is not None:
+            group["seasons"].add(row["season"])
+        for ep in row.get("episodes", []):
+            group["episodes"].add((row.get("season"), ep))
+        group["providers"].update(row.get("streaming_names", []))
+        if row.get("on_streaming"):
+            group["streaming"] = True
+    out = [{
+        "title": g["title"], "type": g["type"], "files": len(g["rows"]),
+        "seasons": sorted(s for s in g["seasons"] if s),
+        "episodes": len(g["episodes"]),
+        "owned": [f"S{int(s):02d}E{int(e):02d}" for s, e in sorted(
+            item for item in g["episodes"] if item[0]
+        )],
+        "streaming": g["streaming"],
+        "providers": sorted(g["providers"]), "tmdb_id": g["tmdb_id"],
+    } for g in groups.values()]
+    return sorted(out, key=lambda g: -g["files"])
+
+
+def grouped_data(kind):
+    rows = rows_for_kind(kind)
+    groups = {}
+    for row in rows:
+        if kind == "music":
+            title = row.get("album") or row.get("collection") or "Unknown album"
+            subtitle = row.get("artist", "")
+            key = (normalise_title(subtitle), normalise_title(title))
+        elif kind == "comic":
+            title = row.get("series") or "Unknown series"
+            subtitle = row.get("publisher", "")
+            key = (normalise_title(title),)
+        elif kind == "audiobook":
+            title = row.get("author") or "Unknown author"
+            subtitle = row.get("series", "")
+            key = (normalise_title(title),)
+        else:
+            continue
+        group = groups.setdefault(key, {
+            "title": title, "subtitle": subtitle, "type": row.get("type", ""),
+            "rows": [], "providers": set(), "streaming": False,
+            "years": set(), "volumes": set(), "duration_sec": 0,
+        })
+        group["rows"].append(row)
+        group["providers"].update(row.get("streaming_names") or [])
+        if row.get("on_streaming"):
+            group["streaming"] = True
+        if row.get("year"):
+            group["years"].add(str(row["year"]))
+        if row.get("volume"):
+            group["volumes"].add(int(row["volume"]))
+        group["duration_sec"] += int(row.get("duration_sec") or 0)
+    out = []
+    for group in groups.values():
+        years = sorted(group["years"])
+        out.append({
+            "title": group["title"], "subtitle": group["subtitle"],
+            "type": group["type"], "files": len(group["rows"]),
+            "count_label": "tracks" if kind == "music" else "issues" if kind == "comic" else "books",
+            "seasons": sorted(group["volumes"]),
+            "years": years,
+            "episodes": (sum(int(r.get("chapters") or 0) for r in group["rows"])
+                         if kind == "audiobook" else len(group["rows"])),
+            "duration_hours": round(group["duration_sec"] / 3600, 1) if kind in ("music", "audiobook") else 0,
+            "streaming": group["streaming"],
+            "providers": sorted(group["providers"]),
+            "owned": ([r.get("title", "") for r in group["rows"]]
+                      if kind == "music" else []),
+            "albums": sorted({r.get("album", "") for r in group["rows"] if r.get("album")}),
+        })
+    return sorted(out, key=lambda g: -g["files"])
+
+
+def health_data(kind="video"):
+    rows = rows_for_kind(kind)
+    total = len(rows)
+    groups = {}
+    for r in rows:
+        if r.get("duplicate"):
+            key = r.get("tmdb_id") or r.get("matched") or r.get("title")
+            groups.setdefault(key, []).append(r)
+    reclaim = 0
+    for grp in groups.values():
+        if kind == "video":
+            best = max(grp, key=lambda r: (
+                {"4K": 4, "1080p": 3, "720p": 2, "480p": 1}.get(r.get("resolution", ""), 0),
+                r.get("file_size", 0),
+            ))
+        elif kind == "music":
+            best = max(grp, key=lambda r: (
+                _FORMAT_RANK.get(str(r.get("audio_format", "")).upper(), 0),
+                int(r.get("bitrate") or 0), int(r.get("file_size") or 0)))
+        elif kind == "audiobook":
+            best = max(grp, key=lambda r: (
+                int(r.get("duration_sec") or 0), int(r.get("file_size") or 0)))
+        else:
+            best = max(grp, key=lambda r: (
+                int(r.get("page_count") or 0), int(r.get("file_size") or 0)))
+        for r in grp:
+            if r is not best:
+                reclaim += r.get("file_size", 0) or 0
+    try:
+        age = datetime.fromtimestamp(
+            os.path.getmtime(cache_path_for_kind(kind))
+        ).strftime("%Y-%m-%d %H:%M")
+    except OSError:
+        age = "n/a"
+    streaming = sum(1 for r in rows if r.get("on_streaming"))
+    unmatched = sum(1 for r in rows if not r.get("matched"))
+    if kind == "music":
+        res = dict(Counter(r.get("audio_format") or "Unknown" for r in rows))
+        codec = dict(Counter(r.get("codec") or "Unknown" for r in rows))
+        cert = dict(Counter(r.get("genre") or "Unknown" for r in rows))
+        res_label, codec_label, cert_label = "FORMAT MIX", "QUALITY MIX", "GENRE MIX"
+        hours = sum(int(r.get("duration_sec") or 0) for r in rows) / 3600
+        cache_entries = len(MUSIC_CACHE)
+        cache_version = MUSIC_CACHE_VERSION
+    elif kind == "audiobook":
+        res = dict(Counter(r.get("codec") or "Unknown" for r in rows))
+        codec = dict(Counter(r.get("publisher") or "Unknown" for r in rows))
+        cert = dict(Counter(r.get("narrator") or "Unknown" for r in rows))
+        res_label, codec_label, cert_label = "FORMAT MIX", "PUBLISHER MIX", "NARRATOR MIX"
+        hours = sum(int(r.get("duration_sec") or 0) for r in rows) / 3600
+        cache_entries = len(AUDIOBOOK_CACHE)
+        cache_version = MUSIC_CACHE_VERSION
+    elif kind == "comic":
+        res = dict(Counter(r.get("codec") or "Unknown" for r in rows))
+        codec = dict(Counter(r.get("publisher") or "Unknown" for r in rows))
+        cert = dict(Counter(r.get("writer") or "Unknown" for r in rows))
+        res_label, codec_label, cert_label = "FORMAT MIX", "PUBLISHER MIX", "WRITER MIX"
+        hours = sum(int(r.get("page_count") or 0) for r in rows) / 60
+        cache_entries = len(COMIC_CACHE)
+        cache_version = MUSIC_CACHE_VERSION
+    else:
+        res = dict(Counter(r.get("resolution") or "Unknown" for r in rows))
+        codec = dict(Counter(r.get("codec") or "Unknown" for r in rows))
+        cert = dict(Counter(r.get("certification") or "Unrated" for r in rows))
+        res_label, codec_label, cert_label = "RESOLUTION MIX", "CODEC MIX", "CERTIFICATION MIX"
+        hours = sum(r.get("runtime", 0) or 0 for r in rows) / 60
+        cache_entries = len(engine.scan_cache)
+        cache_version = core.CACHE_VERSION
+    return {
+        "kind": kind, "total": total, "streaming": streaming, "unmatched": unmatched,
+        "review": sum(1 for r in rows if r.get("needs_review")),
+        "duplicates": sum(1 for r in rows if r.get("duplicate")),
+        "groups": len(groups), "reclaim_gb": reclaim / 1024 ** 3,
+        "size_gb": sum(r.get("file_size", 0) or 0 for r in rows) / 1024 ** 3,
+        "hours": hours,
+        "res": res, "codec": codec, "cert": cert,
+        "res_label": res_label, "codec_label": codec_label, "cert_label": cert_label,
+        "cache_age": age, "cache_entries": cache_entries,
+        "cache_version": cache_version,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
+@app.before_request
+def check_token():
+    if not TOKEN:
+        return None
+    supplied = (
+        request.args.get("token")
+        or request.headers.get("X-Auth-Token")
+        or request.cookies.get("sc_token")
+    )
+    if supplied == TOKEN:
+        return None
+    if request.path == "/":
+        return "Unauthorized — open with ?token=YOUR_TOKEN", 401
+    return jsonify({"ok": False, "message": "Unauthorized"}), 401
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+@app.route("/")
+def index():
+    response = make_response(render_template("index.html"))
+    if TOKEN and request.args.get("token") == TOKEN:
+        response.set_cookie("sc_token", TOKEN, httponly=True, samesite="Lax")
+    return response
+
+
+@app.route("/favicon.ico")
+def favicon():
+    return Response(status=204)
+
+
+@app.route("/api/events")
+def events():
+    client = HUB.subscribe()
+
+    @stream_with_context
+    def generate():
+        try:
+            while True:
+                try:
+                    payload = client.get(timeout=10)
+                    yield "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+        finally:
+            HUB.unsubscribe(client)
+
+    return Response(generate(), mimetype="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.route("/api/status")
+def status():
+    with STATE_LOCK:
+        payload = dict(STATE)
+        payload["errors"] = list(STATE["errors"][-40:])
+    payload["services"] = all_services(rows_for_kind(payload.get("library_kind", "video")))
+    return jsonify(payload)
+
+
+@app.route("/api/config")
+def get_config():
+    cfg = load_config()
+    defaults = {
+        "api_key": "", "folder": "", "region": "GB", "source": "Folder",
+        "workers": 4, "offline": False, "exclude_keywords": core.DEFAULT_EXCLUSIONS,
+        "enrich_details": True, "currency": "£", "service_prices": {},
+        "budget": "", "must_keep_services": [], "optimizer_max_services": 6,
+        "theme": "Dark", "use_tvmaze": True, "use_anilist": False,
+        "omdb_key": "", "review_threshold": 70, "server": {},
+        "thetvdb_key": "", "trakt_client_id": "", "use_anidb": False,
+        "opensubtitles_key": "", "use_imdb_offline": True,
+        "requests_per_minute": 60,
+        "library_kind": "video",
+        "spotify_client_id": "", "spotify_client_secret": "", "spotify_market": "GB",
+        "use_spotify": True, "use_youtube_music": True, "use_deezer": True,
+        "use_apple_music": True, "use_musicbrainz": True, "youtube_api_key": "",
+        "check_audible": True, "check_spotify_audiobooks": True,
+        "check_apple_books": True, "check_google_books": True,
+        "check_kindle": True, "check_kobo": True,
+        "check_kindle_comics": True, "check_google_play_books": True,
+        "check_kobo_comics": True, "comicvine_key": "",
+    }
+    for key, value in defaults.items():
+        cfg.setdefault(key, value)
+    return jsonify(cfg)
+
+
+@app.route("/api/config", methods=["POST"])
+def post_config():
+    cfg = load_config()
+    cfg.update(request.get_json(force=True))
+    save_config(cfg)
+    TMDB_LIMITER.configure(cfg.get("requests_per_minute", 60))
+    return jsonify({"ok": True})
+
+
+def list_drives():
+    """All local drives, mapped network drives and discovered network shares."""
+    drives = []
+    seen = set()
+
+    def add(path, label, kind):
+        if path and path not in seen:
+            seen.add(path)
+            drives.append({"path": path, "label": label, "kind": kind})
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            import string
+            names = {
+                2: "Removable", 3: "Fixed", 4: "Network",
+                5: "CD-ROM", 6: "RAM disk",
+            }
+            get_type = ctypes.windll.kernel32.GetDriveTypeW
+            for letter in string.ascii_uppercase:
+                entry = f"{letter}:\\"
+                try:
+                    drive_type = get_type(entry)
+                except Exception:
+                    continue
+                if drive_type not in (0, 1):
+                    add(entry, entry.rstrip("\\"), names.get(drive_type, "Drive"))
+        except Exception:
+            pass
+        try:
+            output = subprocess.run(
+                ["net", "use"], capture_output=True, text=True, timeout=8
+            ).stdout
+            for line in output.splitlines():
+                match = re.search(r"(\\\\\\[^\s]+\\[^\s]+)", line)
+                if match:
+                    path = match.group(1)
+                    add(path, path, "Network")
+        except Exception:
+            pass
+        # Also offer the network root so UNC paths can be typed directly.
+        add("\\\\", "Network (UNC)", "Network")
+    else:
+        add("/", "/", "Root")
+        for folder in ("/mnt", "/media", "/Volumes"):
+            if os.path.isdir(folder):
+                add(folder, folder, "Mounts")
+                try:
+                    for name in sorted(os.listdir(folder)):
+                        path = os.path.join(folder, name)
+                        if os.path.isdir(path):
+                            add(path, path, "Mount")
+                except OSError:
+                    pass
+    return drives
+
+
+@app.route("/api/browse")
+def browse_dirs():
+    path = request.args.get("path") or os.path.expanduser("~")
+    if path == "\\\\" or path == "//":
+        return jsonify({
+            "path": path, "parent": "", "entries": [], "drives": list_drives(),
+            "message": "Type a UNC path such as \\\\server\\share and press Go.",
+        })
+    try:
+        entries = [
+            {"name": name, "path": os.path.join(path, name)}
+            for name in sorted(os.listdir(path))
+            if os.path.isdir(os.path.join(path, name))
+        ]
+        parent = os.path.dirname(path.rstrip(os.sep))
+        if os.path.splitdrive(path)[1] in ("", "\\", "/"):
+            parent = ""      # drive root: "Up" returns to the drive list
+        return jsonify({
+            "path": path, "parent": parent, "entries": entries,
+            "drives": list_drives(),
+        })
+    except OSError as exc:
+        return jsonify({
+            "error": str(exc), "path": path, "entries": [],
+            "drives": list_drives(),
+        }), 400
+
+
+@app.route("/api/server/test", methods=["POST"])
+def test_server():
+    data = request.get_json(force=True)
+    kind = data.get("kind", "Plex")
+    base = (data.get("url") or "").rstrip("/")
+    token = data.get("token", "")
+    try:
+        if kind == "Plex":
+            result = engine._request_with_retry(
+                f"{base}/library/sections",
+                headers={"X-Plex-Token": token, "Accept": "application/json"},
+            )
+        else:
+            result = engine._request_with_retry(
+                f"{base}/System/Info", params={"api_key": token},
+            )
+        result.raise_for_status()
+        return jsonify({"ok": True})
+    except Exception as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 400
+
+
+@app.route("/api/scan", methods=["POST"])
+def start_scan():
+    with STATE_LOCK:
+        if STATE["scanning"]:
+            return jsonify({"ok": False, "message": "Scan already running"}), 409
+    threading.Thread(
+        target=scan_worker, args=(request.get_json(force=True) or load_config(),),
+        daemon=True,
+    ).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/stop", methods=["POST"])
+def stop_scan():
+    engine.cancel_event.set()
+    PAUSE_EVENT.set()
+    with STATE_LOCK:
+        STATE["paused"] = False
+        STATE["message"] = "Cancelling..."
+    publish_state()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/pause", methods=["POST"])
+def pause_scan():
+    PAUSE_EVENT.clear()
+    with STATE_LOCK:
+        STATE["paused"] = True
+        STATE["message"] = "Scan paused"
+    publish_state()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/resume", methods=["POST"])
+def resume_scan():
+    PAUSE_EVENT.set()
+    with STATE_LOCK:
+        STATE["paused"] = False
+        STATE["message"] = "Scanning..."
+    publish_state()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/clear", methods=["POST"])
+def clear():
+    kind = requested_kind() if request.args.get("library") else "video"
+    payload = request.get_json(silent=True) or {}
+    if payload.get("library"):
+        kind = payload["library"] if payload["library"] in LIBRARY_KINDS else "video"
+    if kind == "video":
+        engine.all_results = []
+    else:
+        set_rows_for_kind(kind, [])
+    with STATE_LOCK:
+        STATE.update(current=0, total=0, filename="", message="Results cleared",
+                     errors=[], finished=None, results=0, services=[],
+                     library_kind=kind)
+    publish_state()
+    return jsonify({"ok": True, "library": kind})
+
+
+@app.route("/api/results")
+def results():
+    return jsonify(filtered_rows())
+
+
+@app.route("/api/results/confirm", methods=["POST"])
+def confirm_rows():
+    paths = set((request.get_json(force=True) or {}).get("paths", []))
+    count = 0
+    stores = [
+        ("video", engine.all_results, engine.scan_cache, core.CACHE_PATH),
+        ("music", MUSIC_ROWS, MUSIC_CACHE, MUSIC_CACHE_PATH),
+        ("audiobook", AUDIOBOOK_ROWS, AUDIOBOOK_CACHE, AUDIOBOOK_CACHE_PATH),
+        ("comic", COMIC_ROWS, COMIC_CACHE, COMIC_CACHE_PATH),
+    ]
+    changed_paths = set()
+    for kind_name, store_rows, cache, cache_path in stores:
+        kind_changed = False
+        for row in store_rows:
+            if row["filepath"] in paths:
+                row["needs_review"] = False
+                row["match_confidence"] = 100
+                entry = cache.get(row["filepath"])
+                if isinstance(entry, dict) and isinstance(entry.get("row"), dict):
+                    entry["row"]["needs_review"] = False
+                    entry["row"]["match_confidence"] = 100
+                    count += 1
+                    kind_changed = True
+                    changed_paths.add(cache_path)
+        if kind_changed:
+            core._atomic_write_json(cache_path, cache)
+    return jsonify({"ok": True, "confirmed": count})
+
+
+@app.route("/api/export")
+def export():
+    fmt = request.args.get("fmt", "csv")
+    kind = requested_kind()
+    rows = filtered_rows(kind)
+    prefix = f"streamcheck-{kind}"
+    if fmt == "json":
+        return Response(
+            json.dumps(rows, indent=2, ensure_ascii=False),
+            mimetype="application/json",
+            headers={"Content-Disposition": f"attachment; filename={prefix}.json"},
+        )
+    fields_by_kind = {
+        "video": ["title", "matched", "type", "providers", "resolution", "codec",
+                  "year", "rating", "certification", "runtime", "filepath", "change"],
+        "music": ["artist", "title", "album", "track_no", "year", "genre", "codec",
+                  "duration_sec", "isrc", "providers", "url", "filepath", "change"],
+        "audiobook": ["author", "title", "narrator", "series", "series_index", "publisher",
+                      "year", "chapters", "duration_sec", "isbn", "asin", "providers",
+                      "url", "filepath", "change"],
+        "comic": ["series", "number", "volume", "issue_title", "writer", "penciller",
+                  "publisher", "year", "page_count", "codec", "isbn", "providers",
+                  "url", "filepath", "change"],
+    }
+    fields = fields_by_kind.get(kind, fields_by_kind["video"])
+    if fmt == "csv":
+        import csv
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+        return Response(buf.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition": f"attachment; filename={prefix}.csv"})
+    if fmt == "xlsx" and HAVE_XLSX:
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "StreamCheck"
+        sheet.append(fields)
+        for row in rows:
+            sheet.append([row.get(field, "") for field in fields])
+        for index, field in enumerate(fields, start=1):
+            sheet.column_dimensions[openpyxl.utils.get_column_letter(index)].width = 20
+        buf = io.BytesIO()
+        workbook.save(buf)
+        buf.seek(0)
+        return Response(
+            buf.getvalue(),
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={prefix}.xlsx"},
+        )
+    return jsonify({"ok": False, "message": "Unsupported or unavailable format"}), 400
+
+
+@app.route("/api/open", methods=["POST"])
+def open_item():
+    data = request.get_json(force=True)
+    target, kind = data.get("target", ""), data.get("kind", "url")
+    try:
+        if kind in ("file", "folder") and os.path.exists(target):
+            os.startfile(target)
+        elif kind == "url" and target:
+            webbrowser.open(target)
+        else:
+            return jsonify({"ok": False, "message": "Target not found"}), 400
+        return jsonify({"ok": True})
+    except Exception as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 400
+
+
+@app.route("/api/optimizer")
+def optimizer():
+    return jsonify(optimizer_data(load_config(), rows_for_kind(requested_kind())))
+
+
+@app.route("/api/shows")
+def shows():
+    kind = requested_kind()
+    if kind == "video":
+        return jsonify(shows_data())
+    return jsonify(grouped_data(kind))
+
+
+@app.route("/api/health")
+def health():
+    return jsonify(health_data(requested_kind()))
+
+
+@app.route("/api/albums/tracks")
+def album_tracks():
+    """MusicBrainz tracklist for an album, for missing-track checks."""
+    album = request.args.get("album", "")
+    artist = request.args.get("artist", "")
+    if not album:
+        return jsonify({"tracks": [], "error": "album required"}), 400
+    query = f'release:"{album}"'
+    if artist:
+        query += f' AND artist:"{artist}"'
+    payload = http_json(
+        "https://musicbrainz.org/ws/2/release/",
+        params={"query": query, "fmt": "json", "limit": 3},
+        headers={"User-Agent": "StreamCheck/2.0 (local-media checker)"},
+        timeout=15, retries=3,
+    )
+    releases = (payload or {}).get("releases") or []
+    release = next((r for r in releases
+                    if normalise_title(r.get("title", "")) == normalise_title(album)), None)
+    if release is None and releases:
+        release = releases[0]
+    if not release:
+        return jsonify({"tracks": [], "error": "Release not found on MusicBrainz"})
+    detail = http_json(
+        f"https://musicbrainz.org/ws/2/release/{release.get('id','')}",
+        params={"fmt": "json", "inc": "recordings"},
+        headers={"User-Agent": "StreamCheck/2.0 (local-media checker)"},
+        timeout=15, retries=3,
+    )
+    tracks = []
+    for media in (detail or {}).get("media") or []:
+        for track in media.get("tracks") or []:
+            recording = track.get("recording") or {}
+            tracks.append({
+                "number": str(track.get("number", "")),
+                "title": recording.get("title") or track.get("title", ""),
+                "duration_sec": int((recording.get("length") or track.get("length") or 0) / 1000),
+            })
+    return jsonify({"tracks": tracks, "release": release.get("title", album),
+                    "url": f"https://musicbrainz.org/release/{release.get('id','')}",
+                    "source": "MusicBrainz"})
+
+
+@app.route("/api/audiobooks/chapters")
+def audiobook_chapters():
+    title = request.args.get("title", "")
+    for row in AUDIOBOOK_ROWS:
+        if row.get("title") == title or row.get("matched") == title:
+            return jsonify({
+                "title": row.get("title", ""), "author": row.get("author", ""),
+                "chapters": int(row.get("chapters") or 0),
+                "gaps": row.get("chapter_gaps", []),
+                "files": row.get("book_files", []),
+                "duration_sec": int(row.get("duration_sec") or 0),
+            })
+    return jsonify({"error": "Audiobook not found in current scan"}), 404
+
+
+@app.route("/api/errors")
+def error_log():
+    try:
+        with open(LOG_PATH, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()[-500:]
+    except OSError:
+        lines = []
+    return jsonify({"path": LOG_PATH, "lines": lines})
+
+
+@app.route("/api/imdb/status")
+def imdb_status():
+    path = os.path.join(IMDB_DIR, "title.basics.tsv.gz")
+    exists = os.path.isfile(path)
+    return jsonify({
+        "installed": exists,
+        "path": path,
+        "size_mb": os.path.getsize(path) / 1024 ** 2 if exists else 0,
+        "indexed": IMDB_META["count"],
+        "loaded": IMDB_META["loaded"],
+    })
+
+
+@app.route("/api/imdb/download", methods=["POST"])
+def imdb_download():
+    with STATE_LOCK:
+        if STATE["scanning"]:
+            return jsonify({"ok": False, "message": "Wait for the scan to finish"}), 409
+
+    def worker():
+        url = "https://datasets.imdbws.com/title.basics.tsv.gz"
+        target = os.path.join(IMDB_DIR, "title.basics.tsv.gz")
+        temp = target + ".part"
+        try:
+            with STATE_LOCK:
+                STATE["message"] = "Downloading IMDb dataset…"
+            publish_state()
+            with requests.get(url, stream=True, timeout=60) as response:
+                response.raise_for_status()
+                with open(temp, "wb") as fh:
+                    for chunk in response.iter_content(chunk_size=1 << 20):
+                        if chunk:
+                            fh.write(chunk)
+            os.replace(temp, target)
+            IMDB_META.update(loaded=False, count=0)
+            load_imdb_index()
+            add_error(f"IMDb dataset ready: {IMDB_META['count']} titles")
+            with STATE_LOCK:
+                STATE["message"] = f"IMDb dataset ready — {IMDB_META['count']} titles"
+        except Exception as exc:
+            try:
+                os.remove(temp)
+            except OSError:
+                pass
+            add_error(f"IMDb download failed: {exc}")
+            with STATE_LOCK:
+                STATE["message"] = f"IMDb download failed: {exc}"
+        publish_state()
+
+    threading.Thread(target=worker, daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/shows/episodes")
+def show_episodes():
+    title = request.args.get("title", "")
+    season = request.args.get("season", "")
+    if not title:
+        return jsonify({"error": "title required"}), 400
+    tv = tvmaze_lookup(title)
+    if not tv or not tv.get("id"):
+        return jsonify({"episodes": [], "error": "Show not found on TVmaze"})
+    try:
+        url = f"https://api.tvmaze.com/shows/{tv['id']}/episodes"
+        params = {"season": season} if season else None
+        response = engine._request_with_retry(url, params=params)
+        response.raise_for_status()
+        episodes = [{
+            "season": item.get("season"),
+            "number": item.get("number"),
+            "name": item.get("name", ""),
+            "airdate": item.get("airdate", ""),
+        } for item in response.json()]
+        return jsonify({"episodes": episodes, "source": "TVmaze"})
+    except Exception as exc:
+        return jsonify({"episodes": [], "error": str(exc)})
+
+
+@app.route("/api/rematch", methods=["POST"])
+def rematch():
+    data = request.get_json(force=True)
+    path = data.get("filepath", "")
+    cfg = load_config()
+    kind = str(data.get("library") or "").lower()
+    if kind not in LIBRARY_KINDS:
+        kind = "video"
+        for candidate_kind, store in (
+            ("music", MUSIC_ROWS), ("audiobook", AUDIOBOOK_ROWS), ("comic", COMIC_ROWS),
+        ):
+            if any(r["filepath"] == path for r in store):
+                kind = candidate_kind
+                break
+    try:
+        if kind == "music":
+            local = read_audio_metadata(path)
+            if data.get("title"):
+                local["title"] = data["title"]
+            if data.get("artist"):
+                local["artist"] = data["artist"]
+            CURRENT_CFG["cfg"] = cfg
+            match = match_music_track(local, cfg)
+            for row in MUSIC_ROWS:
+                if row["filepath"] == path:
+                    fresh = build_music_row(local, match, cfg, previous=row)
+                    row.update({k: v for k, v in fresh.items()
+                                if k not in ("first_seen",)})
+                    _mark_library_duplicates(MUSIC_ROWS, "music")
+                    entry = MUSIC_CACHE.get(path)
+                    if isinstance(entry, dict):
+                        entry["row"] = dict(row)
+                        _save_library_cache("music")
+                    return jsonify({"ok": True, "matched": row["matched"]})
+            return jsonify({"ok": False, "message": "Row not found"})
+        if kind == "audiobook":
+            folder = cfg.get("folder", "")
+            files = row_files = []
+            target = next((r for r in AUDIOBOOK_ROWS if r["filepath"] == path), None)
+            if target:
+                folder = path if os.path.isdir(path) else os.path.dirname(path)
+                files = target.get("book_files", [])
+            metas = [read_audio_metadata(p) for p in files] if files else []
+            books = group_audiobooks(metas, folder) if metas else []
+            book = next((b for b in books if b["filepath"] == path), books[0] if books else None)
+            if book is None:
+                return jsonify({"ok": False, "message": "Audiobook files not found"})
+            if data.get("title"):
+                book["title"] = data["title"]
+            if data.get("artist"):
+                book["author"] = data["artist"]
+            CURRENT_CFG["cfg"] = cfg
+            match = match_audiobook(book, cfg)
+            if target is not None:
+                fresh = build_audiobook_row(book, match, cfg, previous=target)
+                target.update({k: v for k, v in fresh.items() if k != "first_seen"})
+                _mark_library_duplicates(AUDIOBOOK_ROWS, "audiobook")
+                entry = AUDIOBOOK_CACHE.get(path)
+                if isinstance(entry, dict):
+                    entry["row"] = dict(target)
+                    _save_library_cache("audiobook")
+                return jsonify({"ok": True, "matched": target["matched"]})
+            return jsonify({"ok": False, "message": "Row not found"})
+        if kind == "comic":
+            meta = read_comic_metadata(path)
+            if data.get("title"):
+                parsed = parse_comic_filename(data["title"], meta.get("series", ""))
+                meta["series"] = parsed["series"] or meta["series"]
+                meta["number"] = parsed["number"] or meta["number"]
+            CURRENT_CFG["cfg"] = cfg
+            match = match_comic(meta, cfg)
+            for row in COMIC_ROWS:
+                if row["filepath"] == path:
+                    fresh = build_comic_row(meta, match, cfg, previous=row)
+                    row.update({k: v for k, v in fresh.items() if k != "first_seen"})
+                    _mark_library_duplicates(COMIC_ROWS, "comic")
+                    entry = COMIC_CACHE.get(path)
+                    if isinstance(entry, dict):
+                        entry["row"] = dict(row)
+                        _save_library_cache("comic")
+                    return jsonify({"ok": True, "matched": row["matched"]})
+            return jsonify({"ok": False, "message": "Row not found"})
+    except Exception as exc:
+        return jsonify({"ok": False, "message": str(exc)})
+
+    media_type = "tv" if data.get("type") == "TV" else "movie"
+    try:
+        match = enhanced_search(
+            cfg.get("api_key", ""), data.get("title", ""), media_type,
+            filepath=path,
+        )
+        if not match or not match.get("id"):
+            return jsonify({"ok": False, "message": "No match found"})
+        region = (cfg.get("region") or "GB").upper()
+        info = engine.get_watch_providers(
+            cfg.get("api_key", ""), media_type, match["id"], region
+        )
+        for row in engine.all_results:
+            if row["filepath"] == path:
+                matched = match["title"] + (f" ({match['year']})" if match.get("year") else "")
+                row.update({
+                    "matched": matched, "providers": info["description"],
+                    "provider_names": info["names"],
+                    "streaming_names": info.get("streaming_names", []),
+                    "rent_buy_names": info.get("rent_buy_names", []),
+                    "on_streaming": info["streaming"], "url": info.get("url", ""),
+                    "service_links": engine._service_links(
+                        match.get("title", ""), media_type, region,
+                        info.get("streaming_names", []),
+                    ),
+                    "tmdb_id": match.get("id"),
+                    "match_confidence": match.get("confidence", 0),
+                    "needs_review": bool(match.get("needs_review")),
+                    "change": "", "is_new": False,
+                })
+                engine._mark_duplicates()
+                return jsonify({"ok": True, "matched": matched})
+        return jsonify({"ok": False, "message": "Row not found"})
+    except Exception as exc:
+        return jsonify({"ok": False, "message": str(exc)})
+
+
+# ---------------------------------------------------------------------------
+# Frontend is served from templates/index.html + static/app.css/app.js
+# (Flask's default template/static folders next to this file).
+# ---------------------------------------------------------------------------
+TMDB_LIMITER.configure(load_config().get("requests_per_minute", 60))
+restore_cached_results()
+publish_state()   # give SSE clients an immediate snapshot on connect
+
+if __name__ == "__main__":
+    print(f"StreamCheck Web running at http://{HOST}:{PORT}")
+    if TOKEN:
+        print("Token auth enabled — open with ?token=YOUR_TOKEN")
+    url = f"http://{HOST}:{PORT}" + (f"/?token={TOKEN}" if TOKEN else "")
+    threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+    if HAVE_WAITRESS:
+        waitress.serve(app, host=HOST, port=PORT, threads=8)
+    else:
+        app.run(host=HOST, port=PORT, debug=False, threaded=True)

@@ -1,0 +1,6 @@
+# Runtime data (config, caches, logs, downloaded datasets) stays local
+data/
+__pycache__/
+*.pyc
+*.pyo
+.venv/

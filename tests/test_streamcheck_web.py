@@ -1,0 +1,328 @@
+"""Automated API tests for StreamCheckWeb. Run: py -3.11 test_streamcheck_web.py"""
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+BASE = tempfile.mkdtemp(prefix="scweb_test_")
+os.environ["APPDATA"] = BASE
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for candidate in (os.path.join(ROOT, "source"), r"C:\Users\joshw\Downloads"):
+    if os.path.exists(os.path.join(candidate, "streamcheck_core.py")):
+        sys.path.insert(0, candidate)
+        break
+
+import streamcheck_core as core  # noqa: E402
+core.CONFIG_PATH = os.path.join(BASE, "config.json")
+core.CACHE_PATH = os.path.join(BASE, "scan_cache.json")
+
+import StreamCheckWeb as web  # noqa: E402
+
+
+class WebApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.client = web.app.test_client()
+
+    def test_01_index(self):
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(b"StreamCheck", r.data)
+
+    def test_02_config_defaults(self):
+        r = self.client.get("/api/config")
+        self.assertEqual(r.status_code, 200)
+        data = r.get_json()
+        self.assertEqual(data["source"], "Folder")
+        self.assertTrue(data["use_tvmaze"])
+
+    def test_03_config_persist(self):
+        current = self.client.get("/api/config").get_json()
+        current["currency"] = "$"
+        r = self.client.post("/api/config", json=current)
+        self.assertEqual(r.status_code, 200)
+        with open(core.CONFIG_PATH, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["currency"], "$")
+        current["currency"] = "£"
+        self.client.post("/api/config", json=current)
+
+    def test_04_status(self):
+        r = self.client.get("/api/status")
+        data = r.get_json()
+        for key in ("scanning", "paused", "current", "total", "errors", "services"):
+            self.assertIn(key, data)
+
+    def test_05_browse(self):
+        r = self.client.get("/api/browse?path=" + BASE.replace("\\", "%5C"))
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("entries", r.get_json())
+
+    def test_06_results_and_analysis(self):
+        for path in ("/api/results", "/api/optimizer", "/api/shows", "/api/health"):
+            r = self.client.get(path)
+            self.assertEqual(r.status_code, 200, path)
+
+    def test_07_exports(self):
+        for fmt, mime in (
+            ("csv", "text/csv"), ("json", "application/json"),
+            ("xlsx", "spreadsheetml"),
+        ):
+            r = self.client.get("/api/export?fmt=" + fmt)
+            self.assertEqual(r.status_code, 200, fmt)
+            self.assertIn(mime, r.content_type, fmt)
+
+    def test_08_pause_resume_stop(self):
+        for path in ("/api/pause", "/api/resume", "/api/stop", "/api/clear"):
+            r = self.client.post(path)
+            self.assertEqual(r.status_code, 200, path)
+            self.assertTrue(r.get_json()["ok"])
+
+    def test_09_sse(self):
+        r = self.client.get("/api/events", buffered=False)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("text/event-stream", r.content_type)
+
+    def test_10_matching_helpers(self):
+        self.assertEqual(web.normalise_title("The.Show.Name.S01E02"), "show name s01e02")
+        a = web.match_score("Show Name", {"title": "Name, Show"})
+        self.assertGreater(a, 70)
+        self.assertLessEqual(a, 100)
+        self.assertEqual(web.match_score("Alpha", {"title": "Beta"}) < 40, True)
+
+    def test_11_favicon(self):
+        self.assertEqual(self.client.get("/favicon.ico").status_code, 204)
+
+    def test_12_diagnostics(self):
+        r = self.client.get("/api/errors")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("lines", r.get_json())
+        r = self.client.get("/api/imdb/status")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("installed", r.get_json())
+
+    def test_13_rate_limiter(self):
+        old = web.TMDB_LIMITER.rate
+        web.TMDB_LIMITER.configure(120)
+        self.assertEqual(web.TMDB_LIMITER.rate, 120)
+        web.TMDB_LIMITER.configure(old)
+
+    def test_14_opensubtitles_hash(self):
+        p = os.path.join(BASE, "hash.bin")
+        with open(p, "wb") as fh:
+            fh.write(b"x" * 70000)
+        h = web.opensubtitles_hash(p)
+        self.assertEqual(len(h), 16)
+        self.assertTrue(all(c in "0123456789abcdef" for c in h))
+
+    def test_15_explanation_payload(self):
+        # Mock every network path so the suite stays fast and offline.
+        old_candidates = web.ORIGINAL_SEARCH_CANDIDATES
+        web.ORIGINAL_SEARCH_CANDIDATES = lambda *a, **k: [
+            {"id": 1, "title": "Nonexistent Film ZZZ", "year": "2020"}]
+        web.CURRENT_CFG["cfg"] = {"use_tvmaze": False, "review_threshold": 70}
+        try:
+            result = web.enhanced_search("x", "Nonexistent Film ZZZ", "movie", year="2020")
+            self.assertIsNotNone(result)
+            self.assertIn("explanation", result)
+            self.assertEqual(result["explanation"]["source_won"], "tmdb")
+        finally:
+            web.ORIGINAL_SEARCH_CANDIDATES = old_candidates
+            web.CURRENT_CFG["cfg"] = {}
+
+    def test_17_drives(self):
+        r = self.client.get("/api/browse")
+        data = r.get_json()
+        self.assertIn("drives", data)
+        self.assertTrue(any(d["path"].startswith(("C:", "/")) for d in data["drives"]))
+
+    def test_16_episode_endpoint(self):
+        class FakeResponse:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return [{"season": 1, "number": 2, "name": "Ep", "airdate": "2020-01-01"}]
+
+        old_tv, old_req = web.tvmaze_lookup, web.engine._request_with_retry
+        web.tvmaze_lookup = lambda t: {"id": 1, "title": t}
+        web.engine._request_with_retry = lambda *a, **k: FakeResponse()
+        try:
+            r = self.client.get("/api/shows/episodes?title=Show&season=1")
+            data = r.get_json()
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(len(data["episodes"]), 1)
+            self.assertEqual(data["source"], "TVmaze")
+        finally:
+            web.tvmaze_lookup, web.engine._request_with_retry = old_tv, old_req
+
+    def test_18_music_filename_parsing(self):
+        parsed = web.parse_music_filename("01 - Daft Punk - One More Time.mp3")
+        self.assertEqual(parsed["track_no"], 1)
+        self.assertEqual(parsed["artist"], "Daft Punk")
+        self.assertEqual(parsed["title"], "One More Time")
+        parsed = web.parse_music_filename("Some Artist - Some Song.flac")
+        self.assertEqual(parsed["artist"], "Some Artist")
+
+    def test_19_music_scoring_and_providers(self):
+        local = {"title": "One More Time", "artist": "Daft Punk", "album": "Discovery",
+                 "year": 2001, "duration_sec": 320, "isrc": "GBDUW0000053"}
+        cand = {"title": "One More Time", "artist": "Daft Punk", "album": "Discovery",
+                "year": 2001, "duration_sec": 320, "isrc": "GBDUW0000053"}
+        self.assertEqual(web.score_track_candidate(local, cand), 100)
+        parsed = web.parse_deezer_tracks({"data": [{
+            "id": 1, "title": "One More Time", "artist": {"name": "Daft Punk"},
+            "album": {"title": "Discovery", "cover_xl": "https://img/x.jpg"},
+            "duration": 320, "link": "https://deezer.example/1", "preview": "",
+            "isrc": "GBDUW0000053"}]})
+        self.assertEqual(parsed[0]["isrc"], "GBDUW0000053")
+        parsed = web.parse_itunes_songs({"results": [{
+            "trackName": "One More Time", "artistName": "Daft Punk",
+            "collectionName": "Discovery", "trackTimeMillis": 320000,
+            "trackViewUrl": "https://music.apple.example/1",
+            "artworkUrl100": "https://img.example/100x100bb.jpg", "previewUrl": ""}]})
+        self.assertIn("600x600bb.jpg", parsed[0]["artwork_url"])
+
+    def test_20_music_scan_mocked(self):
+        folder = os.path.join(BASE, "music"); os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "Daft Punk - One More Time.mp3")
+        with open(path, "wb") as fh:
+            fh.write(b"fake audio" * 50)
+        old = (web.deezer_track_search, web.itunes_track_search,
+               web.musicbrainz_track_search)
+        web.deezer_track_search = lambda l: [{
+            "title": "One More Time", "artist": "Daft Punk", "album": "Discovery",
+            "duration_sec": 320, "year": 2001, "url": "https://deezer.example/1",
+            "external_id": "1", "artwork_url": "", "preview_url": "",
+            "isrc": "GBDUW0000053"}]
+        web.itunes_track_search = lambda l, cfg: []
+        web.musicbrainz_track_search = lambda l: []
+        try:
+            web.scan_library_worker("music", {
+                "library_kind": "music", "folder": folder, "region": "GB",
+                "workers": 1, "exclude_keywords": "", "use_spotify": False,
+                "use_deezer": True, "use_apple_music": False,
+                "use_musicbrainz": False, "use_youtube_music": True,
+                "youtube_api_key": ""})
+        finally:
+            (web.deezer_track_search, web.itunes_track_search,
+             web.musicbrainz_track_search) = old
+        self.assertEqual(len(web.MUSIC_ROWS), 1)
+        row = web.MUSIC_ROWS[0]
+        self.assertEqual(row["type"], "Music")
+        self.assertIn("Deezer", row["provider_names"])
+        yt = [p for p in row["music_providers"] if p["name"] == "YouTube Music"][0]
+        self.assertEqual(yt["status"], "search_link")
+        r = self.client.get("/api/results?library=music")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(r.get_json()), 1)
+        r = self.client.get("/api/health?library=music")
+        self.assertEqual(r.get_json()["kind"], "music")
+
+    def test_21_audiobook_grouping(self):
+        root = os.path.join(BASE, "audiobooks")
+        book_dir = os.path.join(root, "Jane Author", "The Great Book")
+        os.makedirs(book_dir, exist_ok=True)
+        metas = []
+        for number, name in [(1, "01 - Prelude.mp3"), (3, "03 - Climax.mp3")]:
+            path = os.path.join(book_dir, name)
+            with open(path, "wb") as fh:
+                fh.write(b"audio" * 20)
+            metas.append({"filepath": path, "title": name, "artist": "Jane Author",
+                          "author": "Jane Author", "album": "The Great Book",
+                          "year": 2020, "track_no": number, "disc_no": 0,
+                          "duration_sec": 600, "file_size": 100,
+                          "audio_format": "MP3", "isbn": "", "asin": "",
+                          "series": "", "series_index": "", "narrator": ""})
+        books = web.group_audiobooks(metas, root)
+        self.assertEqual(len(books), 1)
+        self.assertEqual(books[0]["chapters"], 2)
+        self.assertEqual(books[0]["duration_sec"], 1200)
+        self.assertEqual(web.chapter_gaps(books[0]), [2])
+        self.assertEqual(web.isbn10_from_isbn13("9781234567890"), "123456789X")
+        url = web.amazon_product_url("9781234567890", "GB")
+        self.assertIn("amazon.co.uk/dp/123456789X", url)
+
+    def test_22_comic_metadata(self):
+        import zipfile
+        folder = os.path.join(BASE, "comics"); os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "Saga #001 (2012).cbz")
+        xml = ("<ComicInfo><Series>Saga</Series><Number>1</Number>"
+               "<Writer>Brian K. Vaughan</Writer><Publisher>Image Comics</Publisher>"
+               "<Year>2012</Year><PageCount>22</PageCount></ComicInfo>")
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("ComicInfo.xml", xml)
+            for i in range(3):
+                archive.writestr(f"p{i}.jpg", b"img")
+        meta = web.read_comic_metadata(path)
+        self.assertEqual(meta["series"], "Saga")
+        self.assertEqual(meta["writer"], "Brian K. Vaughan")
+        self.assertEqual(meta["page_count"], 22)
+        parsed = web.parse_comic_filename("Saga #001 (2012).cbz")
+        self.assertEqual(parsed["series"], "Saga")
+        self.assertEqual(parsed["number"], "001")
+
+    def test_23_library_endpoints(self):
+        for path in ("/api/results?library=music", "/api/results?library=comic",
+                     "/api/results?library=audiobook", "/api/shows?library=music",
+                     "/api/shows?library=comic", "/api/health?library=comic",
+                     "/api/albums/tracks", "/api/audiobooks/chapters"):
+            r = self.client.get(path)
+            self.assertIn(r.status_code, (200, 400, 404), path)
+        r = self.client.get("/api/export?fmt=csv&library=music")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("artist", r.get_data(as_text=True))
+        r = self.client.get("/api/export?fmt=json&library=comic")
+        self.assertEqual(r.status_code, 200)
+
+    def test_25_concurrent_lookup_cache(self):
+        # Regression: parallel workers writing deezer/musicbrainz.json used to
+        # fail with WinError 5/32 and lose entries (shared .tmp + no lock).
+        import threading
+        old_dir = web.LOOKUP_DIR
+        web.LOOKUP_DIR = os.path.join(BASE, "lookups_concurrent")
+        os.makedirs(web.LOOKUP_DIR, exist_ok=True)
+        errors = []
+
+        def worker(n):
+            for i in range(15):
+                try:
+                    web.lookup_cache_set("deezer", f"k-{n}-{i}", {"v": i})
+                    web.lookup_cache("deezer", f"k-{n}-{i}")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(str(exc))
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        try:
+            self.assertEqual(errors, [])
+            with open(os.path.join(web.LOOKUP_DIR, "deezer.json"),
+                      encoding="utf-8") as fh:
+                self.assertEqual(len(json.load(fh)), 90)
+        finally:
+            web.LOOKUP_DIR = old_dir
+
+    def test_26_frontend_assets(self):
+        for path, needle in (("/static/app.js", b"loadResults"),
+                             ("/static/app.css", b"--primary")):
+            r = self.client.get(path)
+            self.assertEqual(r.status_code, 200, path)
+            self.assertIn(needle, r.data)
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn("/static/app.css", page)
+        self.assertIn("/static/app.js", page)
+        self.assertNotIn("<style>", page)
+
+    def test_24_config_music_defaults(self):
+        data = self.client.get("/api/config").get_json()
+        for key in ("library_kind", "spotify_client_id", "use_youtube_music",
+                    "check_audible", "check_kindle_comics", "comicvine_key"):
+            self.assertIn(key, data)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
