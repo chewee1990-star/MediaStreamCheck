@@ -323,6 +323,64 @@ class WebApiTests(unittest.TestCase):
                     "check_audible", "check_kindle_comics", "comicvine_key"):
             self.assertIn(key, data)
 
+    def test_27_provider_registry(self):
+        kinds = {}
+        for plugin in web.get_providers():
+            for kind in plugin.kinds:
+                kinds.setdefault(kind, set()).add(plugin.name)
+        self.assertIn("Spotify", kinds["music"])
+        self.assertIn("YouTube Music", kinds["music"])
+        self.assertIn("Audible", kinds["audiobook"])
+        self.assertIn("Kindle / comiXology", kinds["comic"])
+        item = web.Item("music", "k", "p.mp3", {
+            "title": "One More Time", "artist": "Daft Punk", "album": "Discovery",
+            "year": 2001, "duration_sec": 320, "isrc": ""})
+        self.assertEqual(item.kind, "music")
+        self.assertEqual(item["title"], "One More Time")
+        old = (web.deezer_track_search, web.itunes_track_search)
+        web.deezer_track_search = lambda l: (_ for _ in ()).throw(RuntimeError("boom"))
+        web.itunes_track_search = lambda l, cfg: [{
+            "title": "One More Time", "artist": "Daft Punk", "album": "Discovery",
+            "duration_sec": 320, "year": 2001, "url": "https://apple.example/1",
+            "external_id": "9", "artwork_url": "", "preview_url": ""}]
+        try:
+            result = web.run_providers("music", item, {
+                "use_spotify": False, "use_youtube_music": False,
+                "use_deezer": True, "use_apple_music": True,
+                "use_musicbrainz": False})
+        finally:
+            web.deezer_track_search, web.itunes_track_search = old
+        names = [h["name"] for h in result["hits"]]
+        self.assertIn("Apple Music", names)
+        self.assertTrue(any("boom" in n for n in result["notes"]))
+
+    def test_28_grouped_video_and_adapters(self):
+        old_rows = web.engine.all_results
+        web.engine.all_results = [
+            {"filepath": r"C:\v\Show.S01E01.mkv", "title": "Show",
+             "matched": "Show (2020)", "type": "TV", "season": 1, "episodes": [1],
+             "streaming_names": ["Netflix"], "on_streaming": True,
+             "tmdb_id": 7, "year": "2020"},
+            {"filepath": r"C:\v\Show.S01E03.mkv", "title": "Show",
+             "matched": "Show (2020)", "type": "TV", "season": 1, "episodes": [3],
+             "streaming_names": ["Netflix"], "on_streaming": True,
+             "tmdb_id": 7, "year": "2020"},
+        ]
+        try:
+            groups = web.grouped_data("video")
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0]["owned"], ["S01E01", "S01E03"])
+            self.assertEqual(groups[0]["episodes"], 2)
+            r = self.client.get("/api/shows?library=video")
+            self.assertEqual(r.status_code, 200)
+        finally:
+            web.engine.all_results = old_rows
+        for kind in web.LIBRARY_KINDS:
+            adapter = web.get_adapter(kind)
+            self.assertEqual(adapter.kind, kind)
+            self.assertTrue(callable(adapter.process))
+            self.assertTrue(callable(adapter.collect))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -14,7 +14,7 @@ touching your main Python installation's settings directory.
 | `source\StreamCheckWeb.py` | Flask + SSE web application (the supported UI) |
 | `source\templates\index.html` | Page template |
 | `source\static\app.js` / `app.css` | Frontend script and styles |
-| `tests\test_streamcheck_web.py` | API test suite (26 tests) |
+| `tests\test_streamcheck_web.py` | API test suite (28 tests) |
 
 This folder is the single canonical copy of the project and is version
 controlled with git (`data\` runtime files are git-ignored).
@@ -39,7 +39,7 @@ cd "C:\Users\joshw\Downloads\StreamCheck-Backup"
 
 py -3.11 RUN.py install    # install dependencies once
 py -3.11 RUN.py web        # web UI, opens browser
-py -3.11 RUN.py tests      # 26 API tests
+py -3.11 RUN.py tests      # 28 API tests
 py -3.11 RUN.py doctor     # check versions and paths
 ```
 
@@ -99,10 +99,16 @@ Each library type has its own cache (`data\MediaStreamChecker\web\*_cache.json`)
 health dashboard, duplicates detection and CSV/JSON/XLSX export. StreamCheck
 is web-only; there is no desktop executable.
 
+All four library types share one scan pipeline and one provider-plugin
+registry (`run_providers` in `StreamCheckWeb.py`): each service (Spotify,
+Deezer, Audible, Kindle, ComicVine, …) is a registered plugin, and the
+frontend renders every library from one config-driven view definition.
+
 - Optimizer (cost/budget/cancel impact), Shows/Albums/Series grouping,
   Library health dashboard
 - CSV / JSON / XLSX export
 
 Run `py -3.11 RUN.py tests` after any change to confirm the API still works.
+
 
 

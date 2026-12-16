@@ -8,12 +8,102 @@ function providerPills(r,confirmedOnly=true){const list=r.music_providers||r.aud
   if(list.length)return list.filter(p=>!confirmedOnly||p.status==='found').map(p=>`<span class="pill ${p.status==='found'?'stream':''}" title="${esc(p.status)}">${esc(p.name)}${p.status!=='found'?' ↗':''}</span>`).join('');
   return (r.provider_names||[]).map(n=>`<span class="pill stream">${esc(n)}</span>`).join('');}
 function bindSortHeaders(){document.querySelectorAll('#resultsHead th[data-s]').forEach(th=>th.onclick=()=>{const k=th.dataset.s;sortDir=sortKey===k?-sortDir:1;sortKey=k;renderTable();});}
-function renderHead(){const h=$('resultsHead');const heads={
- video:[['matched','Title'],['type','Type'],['providers','Streaming'],['resolution','Quality'],['change','Change'],['filepath','File']],
- music:[['matched','Track'],['artist','Artist'],['album','Album'],['providers','Platforms'],['duration_sec','Duration'],['filepath','File']],
- audiobook:[['matched','Book'],['author','Author'],['series','Series'],['providers','Platforms'],['duration_sec','Runtime'],['filepath','Book folder / file']],
- comic:[['matched','Issue'],['series','Series'],['publisher','Publisher'],['providers','Platforms'],['page_count','Pages'],['filepath','File']]}[libraryKind];
+const LIBRARY_VIEWS={
+ video:{
+  detailTitle:'Details',empty:'No results yet — choose a folder and press <b>Scan Library</b>.',noArtwork:'No poster',showOverview:true,
+  columns:[['matched','Title'],['type','Type'],['providers','Streaming'],['resolution','Quality'],['change','Change'],['filepath','File']],
+  heading:r=>r.matched||r.title,
+  subtitle:r=>`${esc(r.year||'')} · ${esc(r.type)} · ${esc((r.genres||[]).join(', '))}`,
+  fields:r=>[['Providers',(r.provider_names||[]).map(esc).join(', ')||'—'],
+            ['Cert',esc(r.certification||'—')],
+            ['Runtime',esc(r.runtime||'—')+' min']],
+  gridSub:r=>`${esc(r.type)} · ${esc(r.resolution||'')}`,
+  artwork:r=>r.poster_path?'https://image.tmdb.org/t/p/w342'+r.poster_path:'',
+  cells:(r,c)=>[
+    `<td>${c.chk}<b>${esc(r.matched||r.title)}</b><br><span class="muted" style="font-size:11px">${esc(r.year||'')} ${esc((r.genres||[]).join(', '))}</span><br>${c.flags}</td>`,
+    `<td>${esc(r.type)}</td>`,
+    `<td>${c.names||'<span class="muted">—</span>'}</td>`,
+    `<td>${esc(r.resolution||'—')} <span class="muted">${esc(r.codec||'')}</span></td>`,
+    `<td>${esc(r.change||'')}</td>`,
+    `<td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td>`],
+  actions:(r,i)=>`<button class="btn sm" onclick="openRow(${i})">Open availability</button>
+    <button class="btn sm" onclick="openTarget('${esc(r.filepath)}','file')">Play file</button>
+    <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.title)}','${esc(r.type)}')">Re-match</button>
+    ${r.trailer_key?`<button class="btn sm" onclick="openTarget('https://www.youtube.com/watch?v=${esc(r.trailer_key)}','url')">Trailer</button>`:''}`},
+ music:{
+  detailTitle:'Track details',empty:'No music yet — choose a music folder and press <b>Scan Music Library</b>.',noArtwork:'No artwork',
+  columns:[['matched','Track'],['artist','Artist'],['album','Album'],['providers','Platforms'],['duration_sec','Duration'],['filepath','File']],
+  heading:r=>r.title||r.matched,
+  subtitle:r=>`${esc(r.artist||'')} · ${esc(r.album||'')} · ${esc(r.year||'')}`,
+  fields:r=>[['Track',`${esc(r.track_no||'—')}${r.disc_no?' · Disc '+esc(r.disc_no):''}`],
+            ['Duration',fmtDuration(r.duration_sec)],
+            ['Quality',esc(r.codec||'—')],
+            ['Genre',esc(r.genre||'—')],
+            ['ISRC',esc(r.isrc||'—')]],
+  gridSub:r=>`${esc(r.artist||'')} · ${fmtDuration(r.duration_sec)}`,
+  artwork:r=>r.artwork_url||(r.poster_path?'https://image.tmdb.org/t/p/w342'+r.poster_path:''),
+  extra:r=>r.preview_url?`<h3 style="color:var(--primary);font-size:12px;margin-top:14px">PREVIEW</h3><audio controls src="${esc(r.preview_url)}" style="width:100%"></audio>`:'',
+  cells:(r,c)=>[
+    `<td>${c.chk}<b>${esc(r.matched||r.title)}</b><br><span class="muted" style="font-size:11px">${esc(r.year||'')} ${esc(r.genre||'')}</span><br>${c.flags}</td>`,
+    `<td>${esc(r.artist||'—')}</td>`,
+    `<td>${esc(r.album||'—')}</td>`,
+    `<td>${c.names||'<span class="muted">—</span>'}</td>`,
+    `<td>${fmtDuration(r.duration_sec)} <span class="muted">${esc(r.codec||'')}</span></td>`,
+    `<td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td>`],
+  actions:(r,i)=>`<button class="btn sm" onclick="openTarget('${esc(r.filepath)}','file')">Play file</button>
+    <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.title)}','Music','${esc(r.artist||'')}')">Re-match</button>`},
+ audiobook:{
+  detailTitle:'Audiobook details',empty:'No audiobooks yet — choose a folder and press <b>Scan Audiobooks</b>.',noArtwork:'No cover',showOverview:true,
+  columns:[['matched','Book'],['author','Author'],['series','Series'],['providers','Platforms'],['duration_sec','Runtime'],['filepath','Book folder / file']],
+  heading:r=>r.title||r.matched,
+  subtitle:r=>`${esc(r.author||'')} · ${esc(r.narrator?'narrated by '+r.narrator:'')} · ${esc(r.year||'')}`,
+  fields:r=>[['Series',`${esc(r.series||'—')} ${esc(r.series_index?'#'+r.series_index:'')}`],
+            ['Publisher',esc(r.publisher||'—')],
+            ['Chapters',esc(r.chapters||0)],
+            ['Runtime',fmtDuration(r.duration_sec)],
+            ['ISBN',esc(r.isbn||'—')],
+            ['ASIN',esc(r.asin||'—')]],
+  gridSub:r=>`${esc(r.author||'')} · ${fmtDuration(r.duration_sec)}`,
+  artwork:r=>r.artwork_url||'',
+  extra:r=>`${r.chapter_gaps&&r.chapter_gaps.length?`<p><span class="pill review">missing chapter numbers: ${esc(r.chapter_gaps.join(', '))}</span></p>`:''}
+    ${(r.book_files&&r.book_files.length)?`<details style="margin-top:12px"><summary style="cursor:pointer;color:var(--primary)">Chapter files (${r.book_files.length})</summary><pre>${esc(r.book_files.slice(0,40).map(p=>p.split(/[\\\/]/).pop()).join('\n'))}</pre></details>`:''}`,
+  cells:(r,c)=>[
+    `<td>${c.chk}<b>${esc(r.matched||r.title)}</b><br><span class="muted" style="font-size:11px">${esc(r.year||'')} · ${esc(r.chapters||0)} chapters · ${esc(r.change||'')}</span><br>${c.flags}</td>`,
+    `<td>${esc(r.author||'—')}</td>`,
+    `<td>${esc(r.series||'—')} ${esc(r.series_index?'#'+r.series_index:'')}</td>`,
+    `<td>${c.names||'<span class="muted">—</span>'}</td>`,
+    `<td>${fmtDuration(r.duration_sec)}</td>`,
+    `<td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td>`],
+  actions:(r,i)=>`<button class="btn sm" onclick="openTarget('${esc(r.filepath)}','folder')">Open book folder</button>
+    <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.title)}','Audiobook','${esc(r.author||'')}')">Re-match</button>`},
+ comic:{
+  detailTitle:'Comic details',empty:'No comics yet — choose a comics folder and press <b>Scan Comics</b>.',noArtwork:'No cover',
+  columns:[['matched','Issue'],['series','Series'],['publisher','Publisher'],['providers','Platforms'],['page_count','Pages'],['filepath','File']],
+  heading:r=>r.matched||r.title,
+  subtitle:r=>`${esc(r.series||'')} · ${esc(r.year||'')}`,
+  fields:r=>[['Writer',esc(r.writer||'—')],
+            ['Penciller',esc(r.penciller||'—')],
+            ['Publisher',esc(r.publisher||'—')],
+            ['Format',esc(r.codec||'—')],
+            ['Pages',esc(r.page_count||0)],
+            ['Volume',esc(r.volume||'—')],
+            ['Genre',esc(r.genre||'—')],
+            ['ISBN',esc(r.isbn||'—')]],
+  gridSub:r=>`${esc(r.publisher||'')} · ${esc(r.page_count||0)} pages`,
+  artwork:r=>r.artwork_url||'',
+  cells:(r,c)=>[
+    `<td>${c.chk}<b>${esc(r.matched||r.title)}</b><br><span class="muted" style="font-size:11px">${esc(r.year||'')} ${esc(r.change||'')}</span><br>${c.flags}</td>`,
+    `<td>${esc(r.series||'—')}</td>`,
+    `<td>${esc(r.publisher||'—')}</td>`,
+    `<td>${c.names||'<span class="muted">—</span>'}</td>`,
+    `<td>${esc(r.page_count||0)} pages <span class="muted">${esc(r.codec||'')}</span></td>`,
+    `<td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td>`],
+  actions:(r,i)=>`<button class="btn sm" onclick="openTarget('${esc(r.filepath)}','file')">Open file</button>
+    <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.series||r.title)}','Comic','')">Re-match</button>`},
+};
+function renderHead(){const h=$('resultsHead');const heads=LIBRARY_VIEWS[libraryKind].columns;
  h.innerHTML='<tr>'+heads.map(x=>`<th data-s="${x[0]}">${x[1]}</th>`).join('')+'</tr>';bindSortHeaders();}
+
 function applyLibraryKind(reload=true){const k=libraryKind;
  $('musicCard').style.display=k==='music'?'block':'none';
  $('audiobookCard').style.display=k==='audiobook'?'block':'none';
@@ -93,89 +183,42 @@ async function loadResults(){
   $('confirmBtn').style.display=filters.review?'inline-block':'none';selected.clear();}
 function renderTable(){const b=$('resultsBody');let sorted=[...rows];
   if(sortKey)sorted.sort((a,c)=>String(a[sortKey]||'').localeCompare(String(c[sortKey]||''))*sortDir);
-  b.innerHTML=sorted.map(r=>{const names=providerPills(r);
-    const flags=(r.needs_review?'<span class="pill review">needs review</span>':'')+(r.duplicate?'<span class="pill">duplicate</span>':'');
-    const chk=filters.review?`<input type="checkbox" data-pick="${esc(r.filepath)}" ${selected.has(r.filepath)?'checked':''}>`:'';
+  const v=LIBRARY_VIEWS[libraryKind];
+  b.innerHTML=sorted.map(r=>{
+    const ctx={
+      names:providerPills(r),
+      flags:(r.needs_review?'<span class="pill review">needs review</span>':'')+(r.duplicate?'<span class="pill">duplicate</span>':''),
+      chk:filters.review?`<input type="checkbox" data-pick="${esc(r.filepath)}" ${selected.has(r.filepath)?'checked':''}>`:''};
     const idx=rows.indexOf(r);
     const attrs=`tabindex="0" aria-label="Details for ${esc(r.matched||r.title)}" onclick="detail(${idx})" ondblclick="openRow(${idx})" onkeydown="if(event.key==='Enter')detail(${idx})"`;
-    if(libraryKind==='music')return `<tr ${attrs}><td>${chk}<b>${esc(r.matched||r.title)}</b><br><span class="muted" style="font-size:11px">${esc(r.year||'')} ${esc(r.genre||'')}</span><br>${flags}</td><td>${esc(r.artist||'—')}</td><td>${esc(r.album||'—')}</td><td>${names||'<span class="muted">—</span>'}</td><td>${fmtDuration(r.duration_sec)} <span class="muted">${esc(r.codec||'')}</span></td><td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td></tr>`;
-    if(libraryKind==='audiobook')return `<tr ${attrs}><td>${chk}<b>${esc(r.matched||r.title)}</b><br><span class="muted" style="font-size:11px">${esc(r.year||'')} · ${esc(r.chapters||0)} chapters · ${esc(r.change||'')}</span><br>${flags}</td><td>${esc(r.author||'—')}</td><td>${esc(r.series||'—')} ${esc(r.series_index?'#'+r.series_index:'')}</td><td>${names||'<span class="muted">—</span>'}</td><td>${fmtDuration(r.duration_sec)}</td><td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td></tr>`;
-    if(libraryKind==='comic')return `<tr ${attrs}><td>${chk}<b>${esc(r.matched||r.title)}</b><br><span class="muted" style="font-size:11px">${esc(r.year||'')} ${esc(r.change||'')}</span><br>${flags}</td><td>${esc(r.series||'—')}</td><td>${esc(r.publisher||'—')}</td><td>${names||'<span class="muted">—</span>'}</td><td>${esc(r.page_count||0)} pages <span class="muted">${esc(r.codec||'')}</span></td><td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td></tr>`;
-    return `<tr ${attrs}><td>${chk}<b>${esc(r.matched||r.title)}</b><br><span class="muted" style="font-size:11px">${esc(r.year||'')} ${esc((r.genres||[]).join(', '))}</span><br>${flags}</td><td>${esc(r.type)}</td><td>${names||'<span class="muted">—</span>'}</td><td>${esc(r.resolution||'—')} <span class="muted">${esc(r.codec||'')}</span></td><td>${esc(r.change||'')}</td><td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td></tr>`;}).join('');
+    return `<tr ${attrs}>${v.cells(r,ctx).join('')}</tr>`;}).join('');
   $('empty').style.display=rows.length?'none':'block';
-  $('empty').innerHTML=rows.length?'':({video:'No results yet — choose a folder and press <b>Scan Library</b>.',music:'No music yet — choose a music folder and press <b>Scan Music Library</b>.',audiobook:'No audiobooks yet — choose a folder and press <b>Scan Audiobooks</b>.',comic:'No comics yet — choose a comics folder and press <b>Scan Comics</b>.'}[libraryKind]);
+  $('empty').innerHTML=rows.length?'':v.empty;
   b.querySelectorAll('[data-pick]').forEach(c=>c.onclick=e=>{e.stopPropagation();const p=c.dataset.pick;c.checked?selected.add(p):selected.delete(p);});}
-function renderGrid(){const g=$('gridView');
+function renderGrid(){const g=$('gridView');const v=LIBRARY_VIEWS[libraryKind];
   g.innerHTML=rows.map(r=>{const idx=rows.indexOf(r);
-    const artwork=r.artwork_url||(r.poster_path?'https://image.tmdb.org/t/p/w342'+r.poster_path:'');
-    const sub=libraryKind==='music'?`${esc(r.artist||'')} · ${fmtDuration(r.duration_sec)}`
-      :libraryKind==='audiobook'?`${esc(r.author||'')} · ${fmtDuration(r.duration_sec)}`
-      :libraryKind==='comic'?`${esc(r.publisher||'')} · ${esc(r.page_count||0)} pages`
-      :`${esc(r.type)} · ${esc(r.resolution||'')}`;
-    return `<div class="tile" role="button" tabindex="0" aria-label="Details for ${esc(r.matched||r.title)}" onclick="detail(${idx})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();detail(${idx})}" >${artwork?`<img loading="lazy" src="${esc(artwork)}" alt="">`:'<div style="aspect-ratio:2/3;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:28px">◈</div>'}<div><b>${esc(r.matched||r.title)}</b><br><span class="muted">${sub}</span>${r.needs_review?'<span class="pill review">review</span>':''}</div></div>`;}).join('');}
+    const artwork=v.artwork(r);
+    return `<div class="tile" role="button" tabindex="0" aria-label="Details for ${esc(r.matched||r.title)}" onclick="detail(${idx})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();detail(${idx})}" >${artwork?`<img loading="lazy" src="${esc(artwork)}" alt="">`:'<div style="aspect-ratio:2/3;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:28px">◈</div>'}<div><b>${esc(r.matched||r.title)}</b><br><span class="muted">${v.gridSub(r)}</span>${r.needs_review?'<span class="pill review">review</span>':''}</div></div>`;}).join('');}
+
 function setView(v){view=v;$('resultsView').style.display=v==='table'?'block':'none';$('gridView').style.display=v==='grid'?'grid':'none';
   $('tableBtn').classList.toggle('primary',v==='table');$('gridBtn').classList.toggle('primary',v==='grid');}
 function providerLinks(r){const list=r.music_providers||r.audio_providers||r.comic_providers||r.providers_list||[];
   if(!list.length)return '';
   return `<h3 style="color:var(--primary);font-size:12px;margin-top:14px">PLATFORMS</h3>`+list.map(p=>`<div style="display:flex;justify-content:space-between;gap:10px;align-items:center;margin:6px 0"><span>${esc(p.name)} <span class="muted" style="font-size:11px">${esc(p.status)}${p.confidence!=null?' · '+esc(p.confidence)+'%':''}</span></span>${p.url?`<button class="btn sm" onclick="openTarget('${esc(p.url)}','url')">Open ${esc(p.name)}</button>`:'<span class="muted">—</span>'}</div>`).join('');}
-function detailMusic(r,i){const artwork=r.artwork_url||(r.poster_path?'https://image.tmdb.org/t/p/w342'+r.poster_path:'');
- showModal('Track details',`<div class="grid2"><div><h2>${esc(r.title||r.matched)}</h2>
- <p class="muted">${esc(r.artist||'')} · ${esc(r.album||'')} · ${esc(r.year||'')}</p>
- <p><b>Track:</b> ${esc(r.track_no||'—')}${r.disc_no?' · Disc '+esc(r.disc_no):''} · <b>Duration:</b> ${fmtDuration(r.duration_sec)} · <b>Quality:</b> ${esc(r.codec||'—')}</p>
- <p><b>Genre:</b> ${esc(r.genre||'—')} · <b>ISRC:</b> ${esc(r.isrc||'—')}</p>
- <p><b>Confidence:</b> ${esc(r.match_confidence||0)}% ${r.needs_review?'<span class="pill review">needs review</span>':''}</p>
- ${r.match_explanation?`<details><summary style="cursor:pointer;color:var(--primary)">Why this match</summary><pre>${esc(JSON.stringify(r.match_explanation,null,2))}</pre></details>`:''}
- ${providerLinks(r)}
- ${r.preview_url?`<h3 style="color:var(--primary);font-size:12px;margin-top:14px">PREVIEW</h3><audio controls src="${esc(r.preview_url)}" style="width:100%"></audio>`:''}
- <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-  <button class="btn sm" onclick="openTarget('${esc(r.filepath)}','file')">Play file</button>
-  <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.title)}','Music','${esc(r.artist||'')}')">Re-match</button>
- </div></div><div>${artwork?`<img src="${esc(artwork)}" alt="" style="width:100%;border-radius:12px">`:'<p class="muted">No artwork</p>'}<pre>${esc(r.filepath)}</pre></div></div>`);}
-function detailAudiobook(r,i){const artwork=r.artwork_url||'';
- showModal('Audiobook details',`<div class="grid2"><div><h2>${esc(r.title||r.matched)}</h2>
- <p class="muted">${esc(r.author||'')} · ${esc(r.narrator?'narrated by '+r.narrator:'')} · ${esc(r.year||'')}</p>
- <p>${esc(r.overview||'')}</p>
- <p><b>Series:</b> ${esc(r.series||'—')} ${esc(r.series_index?'#'+r.series_index:'')} · <b>Publisher:</b> ${esc(r.publisher||'—')}</p>
- <p><b>Chapters:</b> ${esc(r.chapters||0)} · <b>Runtime:</b> ${fmtDuration(r.duration_sec)} · <b>ISBN:</b> ${esc(r.isbn||'—')} · <b>ASIN:</b> ${esc(r.asin||'—')}</p>
- ${r.chapter_gaps&&r.chapter_gaps.length?`<p><span class="pill review">missing chapter numbers: ${esc(r.chapter_gaps.join(', '))}</span></p>`:''}
- <p><b>Confidence:</b> ${esc(r.match_confidence||0)}% ${r.needs_review?'<span class="pill review">needs review</span>':''}</p>
- ${r.match_explanation?`<details><summary style="cursor:pointer;color:var(--primary)">Why this match</summary><pre>${esc(JSON.stringify(r.match_explanation,null,2))}</pre></details>`:''}
- ${providerLinks(r)}
- <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-  <button class="btn sm" onclick="openTarget('${esc(r.filepath)}','folder')">Open book folder</button>
-  <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.title)}','Audiobook','${esc(r.author||'')}')">Re-match</button>
- </div>
- ${(r.book_files&&r.book_files.length)?`<details style="margin-top:12px"><summary style="cursor:pointer;color:var(--primary)">Chapter files (${r.book_files.length})</summary><pre>${esc(r.book_files.slice(0,40).map(p=>p.split(/[\\\\\/]/).pop()).join('\n'))}</pre></details>`:''}
- </div><div>${artwork?`<img src="${esc(artwork)}" alt="" style="width:100%;border-radius:12px">`:'<p class="muted">No cover</p>'}<pre>${esc(r.filepath)}</pre></div></div>`);}
-function detailComic(r,i){const artwork=r.artwork_url||'';
- showModal('Comic details',`<div class="grid2"><div><h2>${esc(r.matched||r.title)}</h2>
- <p class="muted">${esc(r.series||'')} · ${esc(r.year||'')}</p>
- <p><b>Writer:</b> ${esc(r.writer||'—')} · <b>Penciller:</b> ${esc(r.penciller||'—')}</p>
- <p><b>Publisher:</b> ${esc(r.publisher||'—')} · <b>Format:</b> ${esc(r.codec||'—')} · <b>Pages:</b> ${esc(r.page_count||0)}</p>
- <p><b>Volume:</b> ${esc(r.volume||'—')} · <b>Genre:</b> ${esc(r.genre||'—')} · <b>ISBN:</b> ${esc(r.isbn||'—')}</p>
- <p><b>Confidence:</b> ${esc(r.match_confidence||0)}% ${r.needs_review?'<span class="pill review">needs review</span>':''}</p>
- ${r.match_explanation?`<details><summary style="cursor:pointer;color:var(--primary)">Why this match</summary><pre>${esc(JSON.stringify(r.match_explanation,null,2))}</pre></details>`:''}
- ${providerLinks(r)}
- <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-  <button class="btn sm" onclick="openTarget('${esc(r.filepath)}','file')">Open file</button>
-  <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.series||r.title)}','Comic','')">Re-match</button>
- </div></div><div>${artwork?`<img src="${esc(artwork)}" alt="" style="width:100%;border-radius:12px;object-fit:cover">`:'<p class="muted">No cover</p>'}<pre>${esc(r.filepath)}</pre></div></div>`);}
-function detail(i){const r=rows[i];if(!r)return;
- if(libraryKind==='music')return detailMusic(r,i);
- if(libraryKind==='audiobook')return detailAudiobook(r,i);
- if(libraryKind==='comic')return detailComic(r,i);
- showModal('Details',`<div class="grid2"><div><h2>${esc(r.matched||r.title)}</h2>
-  <p class="muted">${esc(r.year||'')} · ${esc(r.type)} · ${esc((r.genres||[]).join(', '))}</p><p>${esc(r.overview||'')}</p>
-  <p><b>Providers:</b> ${(r.provider_names||[]).map(esc).join(', ')||'—'}</p>
-  <p><b>Cert:</b> ${esc(r.certification||'—')} · <b>Runtime:</b> ${esc(r.runtime||'—')} min</p>
+function detail(i){const r=rows[i];if(!r)return;const v=LIBRARY_VIEWS[libraryKind];
+ const artwork=v.artwork(r);
+ showModal(v.detailTitle,`<div class="grid2"><div><h2>${esc(v.heading(r))}</h2>
+  <p class="muted">${v.subtitle(r)}</p>
+  ${v.showOverview&&r.overview?`<p>${esc(r.overview)}</p>`:''}
+  ${v.fields(r).map(f=>`<p><b>${f[0]}:</b> ${f[1]}</p>`).join('')}
   <p><b>Confidence:</b> ${esc(r.match_confidence||0)}% ${r.needs_review?'<span class="pill review">needs review</span>':''} <span class="muted">${esc(r.source||'')}</span></p>
   ${r.match_explanation?`<details><summary style="cursor:pointer;color:var(--primary)">Why this match</summary><pre>${esc(JSON.stringify(r.match_explanation,null,2))}</pre></details>`:''}
+  ${providerLinks(r)}
+  ${v.extra?v.extra(r):''}
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-   <button class="btn sm" onclick="openRow(${i})">Open availability</button>
-   <button class="btn sm" onclick="openTarget('${esc(r.filepath)}','file')">Play file</button>
-   <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.title)}','${esc(r.type)}')">Re-match</button>
-   ${r.trailer_key?`<button class="btn sm" onclick="openTarget('https://www.youtube.com/watch?v=${esc(r.trailer_key)}','url')">Trailer</button>`:''}
-  </div></div><div>${r.poster_path?`<img src="https://image.tmdb.org/t/p/w342${esc(r.poster_path)}" style="width:100%;border-radius:12px">`:'<p class="muted">No poster</p>'}<pre>${esc(r.filepath)}</pre></div></div>`);}
+   ${v.actions(r,i)}
+  </div></div><div>${artwork?`<img src="${esc(artwork)}" alt="" style="width:100%;border-radius:12px">`:`<p class="muted">${v.noArtwork}</p>`}<pre>${esc(r.filepath)}</pre></div></div>`);}
+
 function openRow(i){if(rows[i]?.url)openTarget(rows[i].url,'url');else toast('No availability link');}
 function openTarget(target,kind){api('/api/open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target,kind})}).then(()=>toast('Opened')).catch(e=>toast(e.message));}
 async function rematch(p,t,ty,artist=''){const r=await api('/api/rematch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filepath:p,title:t,type:ty,artist:artist,library:libraryKind})});toast(r.message||('Matched: '+r.matched));closeModal();loadResults();}
