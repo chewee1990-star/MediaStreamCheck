@@ -244,6 +244,8 @@ class Settings:
     check_kobo_comics: bool = True
     comicvine_key: str = field(default="", repr=False)
     short_circuit_isrc: bool = True
+    my_subscriptions: list = field(default_factory=list)
+    subscriptions_only: bool = False
     schedule_enabled: bool = False
     schedule_time: str = "03:00"
     schedule_library: str = "video"
@@ -2885,13 +2887,115 @@ def restore_cached_results():
 # ---------------------------------------------------------------------------
 # Analysis
 # ---------------------------------------------------------------------------
+DECISION_BUCKETS = ("safe_to_delete", "rent_or_buy", "keep_local",
+                    "needs_review", "error")
+
+
+def decision_key(row):
+    """Stable per-item key for persisted user decisions.
+
+    Keyed by absolute path + size (the fingerprint available on every row);
+    folder renames keep the size component stable enough for triage memory
+    in the common case, and decisions can be re-applied after a rescan.
+    """
+    raw = f"{row.get('filepath','')}|{int(row.get('file_size') or 0)}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _row_is_error(row):
+    providers = str(row.get("providers") or "")
+    return bool(row.get("scan_error")) or providers.startswith(
+        ("Error", "TMDb error", "Network error"))
+
+
+def _quality_warning(row):
+    haystack = f"{row.get('filepath','')} {row.get('title','')} {row.get('matched','')}".lower()
+    if any(word in haystack for word in (
+            "extended", "directors cut", "director's cut", "remastered",
+            "unrated", "special edition")):
+        return "Special edition locally — the streaming version may differ"
+    if str(row.get("audio_format") or "").upper() == "FLAC":
+        return "Lossless FLAC locally — streaming audio may be lossy"
+    if str(row.get("resolution") or "") == "4K":
+        return "Local 4K — streaming quality may be lower; check before deleting"
+    return ""
+
+
+def classify_row(row, cfg, decision=None):
+    """Deterministic DecisionBucket for one enriched row.
+
+    Priority: Error -> Needs Review (unless user-confirmed) -> Safe to
+    Delete (subscribed streaming) -> Rent/Buy only -> Keep Local.
+    Unsubscribed-only streaming never counts as Safe to Delete when
+    ``subscriptions_only`` is on and a subscription list exists.
+    """
+    decision = decision or {}
+    threshold = _cfg_int(cfg, "review_threshold", 70, 0, 100)
+    if _row_is_error(row):
+        bucket = "error"
+    elif decision.get("rejected") and str(row.get("tmdb_id") or "") in [
+            str(x) for x in decision.get("rejected", [])]:
+        bucket = "needs_review"
+    elif not decision.get("confirmed") and (
+            row.get("needs_review")
+            or (row.get("matched") and int(row.get("match_confidence") or 0) < threshold)):
+        bucket = "needs_review"
+    elif decision.get("locked"):
+        bucket = "keep_local"
+    else:
+        streaming = list(row.get("streaming_names") or [])
+        rent_buy = list(row.get("rent_buy_names") or [])
+        subs = [str(s) for s in (cfg.get("my_subscriptions") or [])]
+        subs_only = bool(cfg.get("subscriptions_only")) and bool(subs)
+        usable = [n for n in streaming if n in subs] if subs_only else streaming
+        if usable:
+            bucket = "safe_to_delete"
+        elif rent_buy:
+            bucket = "rent_or_buy"
+        else:
+            bucket = "keep_local"
+    last_seen = row.get("last_seen") or ""
+    stale = False
+    try:
+        seen = datetime.fromisoformat(str(last_seen))
+        stale = (datetime.now() - seen).days > 30
+    except (TypeError, ValueError):
+        stale = False
+    return {
+        "decision": bucket,
+        "quality_warning": _quality_warning(row) if bucket == "safe_to_delete" else "",
+        "last_checked_at": last_seen,
+        "stale": stale,
+    }
+
+
+def enrich_rows(rows, kind, cfg=None):
+    """Attach decision/quality/stale fields + persisted user decisions."""
+    cfg = cfg if cfg is not None else apply_env_secrets(load_config())
+    decisions = {}
+    try:
+        decisions = DB.load_decisions(kind)
+    except Exception:
+        decisions = {}
+    for row in rows:
+        key = decision_key(row)
+        decision = decisions.get(key) or {}
+        info = classify_row(row, cfg, decision)
+        row.update(info)
+        row["decision_key"] = key
+        row["user_locked"] = bool(decision.get("locked"))
+        row["rejected_candidate_ids"] = list(decision.get("rejected") or [])
+    return rows
+
+
 def requested_kind():
     kind = (request.args.get("library") or "").lower()
     return kind if kind in LIBRARY_KINDS else "video"
 
 
 def filtered_rows(kind=None):
-    rows = rows_for_kind(kind or requested_kind())
+    lib_kind = kind or requested_kind()
+    rows = enrich_rows(list(rows_for_kind(lib_kind)), lib_kind)
     q = request.args
     search = (q.get("search") or "").strip().lower()
     kind = q.get("type") or core.ALL_TYPES
@@ -2899,12 +3003,13 @@ def filtered_rows(kind=None):
     streaming = q.get("streaming")
     review = q.get("review")
     dup = q.get("duplicates")
+    queue = q.get("queue") or q.get("decision") or ""
     if search:
         rows = [r for r in rows if search in " ".join(
             str(r.get(k, "")) for k in
             ("title", "matched", "providers", "filepath", "genres", "resolution", "codec",
              "artist", "album", "author", "narrator", "series", "writer", "publisher",
-             "genre", "isrc", "isbn")
+             "genre", "isrc", "isbn", "decision")
         ).lower()]
     if kind != core.ALL_TYPES:
         rows = [r for r in rows if r.get("type") == kind]
@@ -2916,8 +3021,14 @@ def filtered_rows(kind=None):
         rows = [r for r in rows if not r.get("on_streaming")]
     if review == "1":
         rows = [r for r in rows if r.get("needs_review")]
-    if dup == "1":
+    if dup == "1" or queue == "duplicates":
         rows = [r for r in rows if r.get("duplicate")]
+    if queue == "review":
+        rows = [r for r in rows if r.get("decision") == "needs_review"]
+    elif queue == "errors":
+        rows = [r for r in rows if r.get("decision") == "error"]
+    elif queue in DECISION_BUCKETS:
+        rows = [r for r in rows if r.get("decision") == queue]
     sort_key = q.get("sort") or ""
     allowed_sorts = {
         "matched", "title", "type", "providers", "resolution", "codec", "change",
@@ -3029,8 +3140,9 @@ def optimizer_data(cfg, rows=None):
     }
 
 
-def grouped_data(kind):
-    rows = rows_for_kind(kind)
+def grouped_data(kind, cfg=None):
+    cfg = cfg if cfg is not None else apply_env_secrets(load_config())
+    rows = enrich_rows(list(rows_for_kind(kind)), kind, cfg)
     groups = {}
     for row in rows:
         if kind == "music":
@@ -3076,6 +3188,19 @@ def grouped_data(kind):
     out = []
     for group in groups.values():
         years = sorted(group["years"])
+        buckets = [r.get("decision", "keep_local") for r in group["rows"]]
+        safe_count = buckets.count("safe_to_delete")
+        rent_count = buckets.count("rent_or_buy")
+        if "error" in buckets:
+            rollup = "Error"
+        elif "needs_review" in buckets:
+            rollup = "Needs Review"
+        elif safe_count == len(buckets) and buckets:
+            rollup = "100% Streaming"
+        elif safe_count or rent_count:
+            rollup = f"Partial {safe_count}/{len(buckets)}"
+        else:
+            rollup = "Local Only"
         out.append({
             "title": group["title"], "subtitle": group["subtitle"],
             "type": group["type"], "files": len(group["rows"]),
@@ -3088,6 +3213,8 @@ def grouped_data(kind):
                          else sum(int(r.get("chapters") or 0) for r in group["rows"])
                          if kind == "audiobook" else len(group["rows"])),
             "duration_hours": round(group["duration_sec"] / 3600, 1) if kind in ("music", "audiobook") else 0,
+            "rollup_status": rollup,
+            "bytes": sum(int(r.get("file_size") or 0) for r in group["rows"]),
             "streaming": group["streaming"],
             "providers": sorted(group["providers"]),
             "tmdb_id": group.get("tmdb_id"),
@@ -3167,6 +3294,15 @@ def health_data(kind="video"):
         hours = sum(r.get("runtime", 0) or 0 for r in rows) / 60
         cache_entries = len(engine.scan_cache)
         cache_version = core.CACHE_VERSION
+    enrich_rows(rows, kind, apply_env_secrets(load_config()))
+    bucket_summary = {
+        bucket: {
+            "count": sum(1 for r in rows if r.get("decision") == bucket),
+            "bytes": sum(int(r.get("file_size") or 0) for r in rows
+                         if r.get("decision") == bucket),
+        }
+        for bucket in DECISION_BUCKETS
+    }
     confidences = [int(r.get("match_confidence") or 0) for r in rows]
     confidence_hist = {
         "<50": sum(1 for c in confidences if c < 50),
@@ -3178,6 +3314,8 @@ def health_data(kind="video"):
     return {
         "kind": kind, "total": total, "streaming": streaming, "unmatched": unmatched,
         "confidence": confidence_hist,
+        "buckets": bucket_summary,
+        "reclaimable_bytes": bucket_summary["safe_to_delete"]["bytes"],
         "review": sum(1 for r in rows if r.get("needs_review")),
         "duplicates": sum(1 for r in rows if r.get("duplicate")),
         "groups": len(groups), "reclaim_gb": reclaim / 1024 ** 3,
@@ -3688,27 +3826,9 @@ def export():
             lines.append(row.get("filepath", ""))
         return Response("\n".join(lines) + "\n", mimetype="audio/x-mpegurl",
                         headers={"Content-Disposition": f"attachment; filename={prefix}.m3u"})
-    fields_by_kind = {
-        "video": ["title", "matched", "type", "providers", "resolution", "codec",
-                  "year", "rating", "certification", "runtime", "filepath", "change"],
-        "music": ["artist", "title", "album", "track_no", "year", "genre", "codec",
-                  "duration_sec", "isrc", "providers", "url", "filepath", "change"],
-        "audiobook": ["author", "title", "narrator", "series", "series_index", "publisher",
-                      "year", "chapters", "duration_sec", "isbn", "asin", "providers",
-                      "url", "filepath", "change"],
-        "comic": ["series", "number", "volume", "issue_title", "writer", "penciller",
-                  "publisher", "year", "page_count", "codec", "isbn", "providers",
-                  "url", "filepath", "change"],
-    }
-    fields = fields_by_kind.get(kind, fields_by_kind["video"])
+    fields = _export_fields(kind)
     if fmt == "csv":
-        import csv
-        buf = io.StringIO()
-        writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
-        return Response(buf.getvalue(), mimetype="text/csv",
+        return Response(_csv_text(rows, fields), mimetype="text/csv",
                         headers={"Content-Disposition": f"attachment; filename={prefix}.csv"})
     if fmt == "xlsx" and HAVE_XLSX:
         workbook = openpyxl.Workbook()
@@ -3728,6 +3848,495 @@ def export():
             headers={"Content-Disposition": f"attachment; filename={prefix}.xlsx"},
         )
     return jsonify({"ok": False, "message": "Unsupported or unavailable format"}), 400
+
+def _export_fields(kind):
+    return {
+        "video": ["title", "matched", "type", "providers", "resolution", "codec",
+                  "year", "rating", "certification", "runtime", "filepath", "change"],
+        "music": ["artist", "title", "album", "track_no", "year", "genre", "codec",
+                  "duration_sec", "isrc", "providers", "url", "filepath", "change"],
+        "audiobook": ["author", "title", "narrator", "series", "series_index", "publisher",
+                      "year", "chapters", "duration_sec", "isbn", "asin", "providers",
+                      "url", "filepath", "change"],
+        "comic": ["series", "number", "volume", "issue_title", "writer", "penciller",
+                  "publisher", "year", "page_count", "codec", "isbn", "providers",
+                  "url", "filepath", "change"],
+    }.get(kind, ["title", "matched", "type", "providers", "resolution", "codec",
+                 "year", "rating", "certification", "runtime", "filepath", "change"])
+
+
+def _csv_text(rows, fields):
+    import csv
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+    return buf.getvalue()
+
+
+def _find_row(kind, path):
+    for row in rows_for_kind(kind):
+        if row.get("filepath") == path:
+            return row
+    return None
+
+
+def _find_row_any(path):
+    for kind in LIBRARY_KINDS:
+        row = _find_row(kind, path)
+        if row is not None:
+            return kind, row
+    return None, None
+
+
+def _fmt_gb(num_bytes):
+    return f"{(num_bytes or 0) / 1024 ** 3:.2f} GB"
+
+
+def _offers_from_provider_info(info, title, media_type, cfg):
+    subs_only_names = cfg.get("my_subscriptions") or []
+    offers = []
+    type_map = {"Subscription": "flatrate", "Free": "free",
+                "Free with ads": "ads", "Rent": "rent", "Buy": "buy"}
+    for segment in str(info.get("description") or "").split(";"):
+        if ":" not in segment:
+            continue
+        label, names_text = segment.split(":", 1)
+        offer_type = type_map.get(label.strip())
+        if not offer_type:
+            continue
+        names = [n.strip() for n in names_text.split(",") if n.strip()]
+        links = engine._service_links(title, media_type, info.get("region", ""), names)
+        for name in names:
+            offers.append({
+                "provider": name, "type": offer_type,
+                "isUserSubscribed": name in subs_only_names,
+                "priceFormatted": None,
+                "url": links.get(name) or info.get("url", ""),
+            })
+    return offers
+
+
+@app.route("/api/decisions", methods=["POST"])
+def set_decisions():
+    data = request.get_json(silent=True) or {}
+    kind = data.get("library") if data.get("library") in LIBRARY_KINDS else "video"
+    mode = data.get("decision")  # keep_local | confirmed | None (clear)
+    updated = 0
+    for path in data.get("paths", []):
+        row = _find_row(kind, path)
+        if row is None:
+            continue
+        key = decision_key(row)
+        existing = DB.get_decision(kind, key) or {}
+        if mode == "keep_local":
+            existing["locked"] = True
+        elif mode == "confirmed":
+            existing["confirmed"] = True
+            candidate_id = data.get("candidate_id") or row.get("tmdb_id") or ""
+            existing["candidate_id"] = str(candidate_id)
+            row["needs_review"] = False
+            row["match_confidence"] = 100
+            entry = cache_for_kind(kind).get(path)
+            if isinstance(entry, dict) and isinstance(entry.get("row"), dict):
+                entry["row"]["needs_review"] = False
+                entry["row"]["match_confidence"] = 100
+                _db_put(kind, path, entry)
+        else:
+            existing.pop("locked", None)
+            existing.pop("confirmed", None)
+            existing.pop("candidate_id", None)
+        DB.put_decision(kind, key, existing)
+        row["user_locked"] = bool(existing.get("locked"))
+        updated += 1
+    return jsonify({"ok": True, "updated": updated})
+
+
+@app.route("/api/decisions/reject", methods=["POST"])
+def reject_candidate():
+    data = request.get_json(silent=True) or {}
+    kind = data.get("library") if data.get("library") in LIBRARY_KINDS else "video"
+    path = data.get("path", "")
+    candidate_id = str(data.get("candidate_id") or "")
+    row = _find_row(kind, path)
+    if row is None or not candidate_id:
+        return jsonify({"ok": False, "message": "Row or candidate not found."}), 404
+    key = decision_key(row)
+    existing = DB.get_decision(kind, key) or {}
+    rejected = [str(x) for x in (existing.get("rejected") or [])]
+    if candidate_id not in rejected:
+        rejected.append(candidate_id)
+    existing["rejected"] = rejected
+    existing.pop("confirmed", None)
+    DB.put_decision(kind, key, existing)
+    if str(row.get("tmdb_id") or "") == candidate_id:
+        row["needs_review"] = True
+        entry = cache_for_kind(kind).get(path)
+        if isinstance(entry, dict) and isinstance(entry.get("row"), dict):
+            entry["row"]["needs_review"] = True
+            _db_put(kind, path, entry)
+    return jsonify({"ok": True, "rejected": rejected})
+
+
+@app.route("/api/candidates")
+def item_candidates():
+    kind = requested_kind()
+    path = request.args.get("path", "")
+    row = _find_row(kind, path)
+    if row is None:
+        return jsonify({"ok": False, "message": "Row not found."}), 404
+    cfg = apply_env_secrets(load_config())
+    key = decision_key(row)
+    decision = DB.get_decision(kind, key) or {}
+    rejected = [str(x) for x in (decision.get("rejected") or [])]
+    cached = DB.get_candidates(kind, path)
+    if cached is not None:
+        visible = [c for c in cached if str(c.get("id")) not in rejected]
+        return jsonify({"candidates": visible, "rejected": rejected, "cached": True,
+                        "current_id": str(row.get("tmdb_id") or "")})
+    candidates = []
+    current_id = ""
+    if kind == "video":
+        media_type = "tv" if row.get("type") == "TV" else "movie"
+        region = (cfg.get("region") or "GB").upper()
+        try:
+            found = engine.search_candidates(
+                cfg.get("api_key", ""), row.get("title", ""), media_type,
+                year=row.get("year") if media_type == "movie" else None, limit=5)
+        except Exception:
+            found = []
+        current_id = str(row.get("tmdb_id") or "")
+        for index, cand in enumerate(found):
+            signals = []
+            if normalise_title(cand.get("title", "")) == normalise_title(row.get("title", "")):
+                signals.append("Title exact")
+            if cand.get("year") and str(cand.get("year")) == str(row.get("year") or ""):
+                signals.append(f"Year match ({cand.get('year')})")
+            if str(cand.get("id")) == current_id:
+                signals.append("Current match")
+                if row.get("runtime"):
+                    signals.append(f"Runtime {row['runtime']}m (local)")
+            offers = []
+            if index < 3 and cand.get("id"):
+                try:
+                    info = engine._cached_provider(
+                        cfg.get("api_key", ""), media_type, cand["id"], region)
+                    offers = _offers_from_provider_info(
+                        info, cand.get("title", ""), media_type, cfg)
+                except Exception:
+                    offers = []
+            poster = cand.get("poster_path") or ""
+            candidates.append({
+                "id": str(cand.get("id")), "title": cand.get("title", ""),
+                "year": cand.get("year") or None,
+                "confidence": int(cand.get("confidence") or 0),
+                "matchSignals": signals, "offers": offers,
+                "posterUrl": (core.POSTER_BASE_URL + poster) if poster else "",
+            })
+    else:
+        hits = (row.get("music_providers") or row.get("audio_providers")
+                or row.get("comic_providers") or row.get("providers_list") or [])
+        for hit in hits:
+            candidate_id = str(hit.get("external_id") or hit.get("name") or "")
+            if not current_id and hit.get("status") == "found":
+                current_id = candidate_id
+            candidates.append({
+                "id": candidate_id,
+                "title": hit.get("matched_title") or row.get("title", ""),
+                "year": int(row.get("year") or 0) or None,
+                "confidence": int(hit.get("confidence") or 0),
+                "matchSignals": [f"Matched on {hit.get('name', '')}"]
+                + ([f"Runtime {row['runtime']}m (local)"] if row.get("runtime") and hit.get("name") == (row.get("streaming_names") or [""])[0] else []),
+                "offers": [{
+                    "provider": hit.get("name", ""), "type": "flatrate",
+                    "isUserSubscribed": hit.get("name") in (cfg.get("my_subscriptions") or []),
+                    "priceFormatted": None, "url": hit.get("url", ""),
+                }],
+                "posterUrl": hit.get("artwork_url", "") or row.get("artwork_url", ""),
+            })
+    candidates.sort(key=lambda c: c.get("confidence", 0), reverse=True)
+    try:
+        DB.put_candidates(kind, path, candidates)
+    except Exception:
+        pass
+    visible = [c for c in candidates if str(c.get("id")) not in rejected]
+    return jsonify({"candidates": visible, "rejected": rejected, "cached": False,
+                    "current_id": current_id})
+
+
+def _force_reprocess(row, kind, cfg):
+    path = row["filepath"]
+    if kind == "video":
+        engine.scan_cache.pop(path, None)
+        engine.search_cache.clear()
+        DB.delete_item("video", path)
+        return _video_process(path, cfg, 1, 1)
+    if kind == "music":
+        MUSIC_CACHE.pop(path, None)
+        DB.delete_item("music", path)
+        return process_music_file(path, cfg)
+    if kind == "comic":
+        COMIC_CACHE.pop(path, None)
+        DB.delete_item("comic", path)
+        return process_comic_file(path, cfg)
+    # audiobook
+    AUDIOBOOK_CACHE.pop(path, None)
+    DB.delete_item("audiobook", path)
+    files = row.get("book_files") or [path]
+    metas = [read_audio_metadata(p) for p in files]
+    books = group_audiobooks(metas, cfg.get("folder", ""))
+    book = next((b for b in books if b["filepath"] == path), books[0] if books else None)
+    if book is None:
+        return None
+    return process_audiobook_book(
+        Item("audiobook", book["filepath"], book["filepath"], book, files=book["files"]), cfg)
+
+
+@app.route("/api/recheck", methods=["POST"])
+def recheck_rows():
+    data = request.get_json(silent=True) or {}
+    kind = data.get("library") if data.get("library") in LIBRARY_KINDS else "video"
+    # Prefer the client's current config (provider toggles/credentials as shown
+    # in the UI); fall back to the stored config.
+    cfg = apply_env_secrets({**load_config(), **(data.get("cfg") or {})})
+    cfg["library_kind"] = kind
+    CURRENT_CFG["cfg"] = cfg
+    updated = 0
+    rows = rows_for_kind(kind)
+    for path in data.get("paths", []):
+        row = _find_row(kind, path)
+        if row is None:
+            continue
+        try:
+            fresh = _force_reprocess(row, kind, cfg)
+        except Exception as exc:
+            add_error(f"Re-check failed for {os.path.basename(str(path))}: {exc}")
+            continue
+        if fresh:
+            idx = rows.index(row)
+            rows[idx] = fresh
+            updated += 1
+    if kind == "video":
+        engine._mark_duplicates()
+    else:
+        _mark_library_duplicates(rows, kind)
+    set_rows_for_kind(kind, rows)
+    if kind == "video":
+        _save_video_cache()
+    else:
+        _save_library_cache(kind)
+    publish_state()
+    return jsonify({"ok": True, "updated": updated})
+
+
+def _path_size(path):
+    try:
+        if os.path.isdir(path):
+            total = 0
+            for root, _dirs, names in os.walk(path):
+                for name in names:
+                    try:
+                        total += os.path.getsize(os.path.join(root, name))
+                    except OSError:
+                        pass
+            return total
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+@app.route("/api/quarantine", methods=["POST"])
+def quarantine():
+    import shutil as _shutil
+    data = request.get_json(silent=True) or {}
+    paths = data.get("paths", [])
+    dry_run = not bool(data.get("confirm"))
+    items = []
+    for path in paths:
+        _kind, row = _find_row_any(path)
+        size = int(row.get("file_size") or 0) if row else _path_size(path)
+        items.append({"path": path, "bytes": size})
+    total_bytes = sum(i["bytes"] for i in items)
+    if dry_run:
+        return jsonify({"ok": True, "dry_run": True, "count": len(items),
+                        "bytes": total_bytes, "items": items})
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    dest_dir = os.path.join(DATA_DIR, "quarantine", stamp)
+    os.makedirs(dest_dir, exist_ok=True)
+    moves = []
+    for item in items:
+        src = item["path"]
+        if not os.path.exists(src):
+            continue
+        dest = os.path.join(dest_dir, os.path.basename(src.rstrip(os.sep)) or "item")
+        counter = 1
+        base_dest = dest
+        while os.path.exists(dest):
+            counter += 1
+            dest = f"{base_dest}.{counter}"
+        _shutil.move(src, dest)
+        moves.append({"src": src, "dst": dest, "bytes": item["bytes"]})
+    action_id = DB.log_action("quarantine", {
+        "moves": moves, "bytes": sum(m["bytes"] for m in moves), "undone": False})
+    return jsonify({"ok": True, "dry_run": False, "count": len(moves),
+                    "bytes": sum(m["bytes"] for m in moves),
+                    "action_id": action_id, "items": moves})
+
+
+@app.route("/api/quarantine/undo", methods=["POST"])
+def quarantine_undo():
+    import shutil as _shutil
+    data = request.get_json(silent=True) or {}
+    action_id = data.get("action_id")
+    if not action_id:
+        return jsonify({"ok": False, "message": "action_id required."}), 400
+    found = DB.get_action(action_id)
+    if not found:
+        return jsonify({"ok": False, "message": "Action not found."}), 404
+    _kind, detail = found
+    if detail.get("undone"):
+        return jsonify({"ok": False, "message": "Already undone."}), 400
+    restored = 0
+    for move in detail.get("moves", []):
+        src, dst = move.get("dst", ""), move.get("src", "")
+        if src and dst and os.path.exists(src):
+            os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+            _shutil.move(src, dst)
+            restored += 1
+    detail["undone"] = True
+    DB.update_action(action_id, detail)
+    return jsonify({"ok": True, "restored": restored})
+
+
+@app.route("/api/report")
+def availability_report():
+    kind = requested_kind()
+    cfg = apply_env_secrets(load_config())
+    rows = enrich_rows(list(rows_for_kind(kind)), kind, cfg)
+    buckets = {
+        bucket: {
+            "count": sum(1 for r in rows if r.get("decision") == bucket),
+            "bytes": sum(int(r.get("file_size") or 0) for r in rows
+                         if r.get("decision") == bucket),
+        }
+        for bucket in DECISION_BUCKETS
+    }
+    shelves = {}
+    for bucket in ("safe_to_delete", "keep_local", "rent_or_buy"):
+        shelf_rows = sorted(
+            (r for r in rows if r.get("decision") == bucket),
+            key=lambda r: int(r.get("file_size") or 0), reverse=True)
+        shelves[bucket] = [{
+            "title": r.get("matched") or r.get("title", ""),
+            "year": r.get("year") or "", "bytes": int(r.get("file_size") or 0),
+            "format": r.get("codec") or r.get("resolution") or "",
+            "platforms": (r.get("streaming_names") or r.get("provider_names") or []),
+            "artwork": r.get("artwork_url")
+            or ((core.POSTER_BASE_URL + r["poster_path"]) if r.get("poster_path") else ""),
+            "filepath": r.get("filepath", ""),
+        } for r in shelf_rows[:12]]
+    return jsonify({
+        "kind": kind, "region": cfg.get("region") or "GB",
+        "total": len(rows), "total_bytes": sum(int(r.get("file_size") or 0) for r in rows),
+        "reclaimable_bytes": buckets["safe_to_delete"]["bytes"],
+        "needs_review": buckets["needs_review"]["count"],
+        "buckets": buckets, "shelves": shelves,
+        "last_updated": max([str(r.get("last_seen") or "") for r in rows], default=""),
+    })
+
+
+def _make_pdf_bytes(title, lines):
+    def esc_text(s):
+        text = str(s).encode("latin-1", "replace").decode("latin-1")
+        return (text.replace(chr(92), chr(92) * 2)
+                .replace("(", chr(92) + "(")
+                .replace(")", chr(92) + ")"))
+
+    per_page = 45
+    pages = [lines[i:i + per_page] for i in range(0, max(1, len(lines)), per_page)] or [[]]
+
+    def content_stream(page_lines, first=False):
+        out = ["BT /F1 16 Tf 50 800 Td (" + esc_text(title) + ") Tj ET"]
+        y = 770 if first else 800
+        out.append(f"BT /F1 10 Tf 50 {y} Td 14 TL")
+        for line in page_lines:
+            out.append("(" + esc_text(line) + ") Tj T*")
+        out.append("ET")
+        return "\n".join(out).encode("latin-1")
+
+    font_obj = 3
+    page_obj_start = 4
+    bodies = []
+    kids = []
+    for i, _page_lines in enumerate(pages):
+        kids.append(f"{page_obj_start + i * 2} 0 R")
+    bodies.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    bodies.append(
+        f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(pages)} >>".encode("latin-1"))
+    bodies.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    for i, page_lines in enumerate(pages):
+        page_id = page_obj_start + i * 2
+        content_id = page_id + 1
+        bodies.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 {font_obj} 0 R >> >> /Contents {content_id} 0 R >>".encode("latin-1"))
+        stream = content_stream(page_lines, first=(i == 0))
+        bodies.append(b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for idx, body in enumerate(bodies, start=1):
+        offsets.append(len(out))
+        out += f"{idx} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref_pos = len(out)
+    out += f"xref\n0 {len(bodies) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {len(bodies) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n").encode("latin-1")
+    return bytes(out)
+
+@app.route("/api/report/pdf")
+def report_pdf():
+    kind = requested_kind()
+    cfg = apply_env_secrets(load_config())
+    rows = enrich_rows(list(rows_for_kind(kind)), kind, cfg)
+    region = cfg.get("region") or "GB"
+    lines = [
+        f"StreamCheck Availability Report ({region})",
+        f"{len(rows)} titles scanned - "
+        f"{_fmt_gb(sum(int(r.get('file_size') or 0) for r in rows if r.get('decision') == 'safe_to_delete'))} safe to free up",
+        "",
+    ]
+    for bucket in ("safe_to_delete", "rent_or_buy", "keep_local", "needs_review", "error"):
+        bucket_rows = [r for r in rows if r.get("decision") == bucket]
+        lines.append(f"{bucket.upper()} ({len(bucket_rows)})")
+        for row in bucket_rows:
+            platforms = ", ".join(row.get("streaming_names") or row.get("provider_names") or [])
+            lines.append(
+                f"- {row.get('matched') or row.get('title', '')} ({row.get('year') or '?'})"
+                f" - {_fmt_gb(int(row.get('file_size') or 0))} - {platforms}")
+        lines.append("")
+    pdf = _make_pdf_bytes("StreamCheck Availability Report", lines)
+    return Response(pdf, mimetype="application/pdf",
+                    headers={"Content-Disposition": f"attachment; filename=streamcheck-report-{kind}.pdf"})
+
+
+@app.route("/api/export/selected", methods=["POST"])
+def export_selected():
+    data = request.get_json(silent=True) or {}
+    kind = data.get("library") if data.get("library") in LIBRARY_KINDS else "video"
+    by_path = {r.get("filepath"): r for r in rows_for_kind(kind)}
+    rows = [by_path[p] for p in data.get("paths", []) if p in by_path]
+    fmt = data.get("fmt") or "csv"
+    if fmt == "json":
+        return Response(json.dumps(rows, indent=2, ensure_ascii=False),
+                        mimetype="application/json",
+                        headers={"Content-Disposition": f"attachment; filename=streamcheck-{kind}-selected.json"})
+    return Response(_csv_text(rows, _export_fields(kind)), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename=streamcheck-{kind}-selected.csv"})
+
 
 
 @app.route("/api/open", methods=["POST"])
@@ -3753,7 +4362,7 @@ def optimizer():
 
 @app.route("/api/shows")
 def shows():
-    return jsonify(grouped_data(requested_kind()))
+    return jsonify(grouped_data(requested_kind(), apply_env_secrets(load_config())))
 
 
 @app.route("/api/health")

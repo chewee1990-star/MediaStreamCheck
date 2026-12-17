@@ -15,7 +15,7 @@ import threading
 import time
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class Storage:
@@ -48,6 +48,26 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY,
                     value TEXT
+                );
+                CREATE TABLE IF NOT EXISTS decisions (
+                    kind TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (kind, key)
+                );
+                CREATE TABLE IF NOT EXISTS candidates (
+                    kind TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    candidates TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (kind, key)
+                );
+                CREATE TABLE IF NOT EXISTS actions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at REAL NOT NULL
                 );
                 """
             )
@@ -208,6 +228,97 @@ class Storage:
                 pass
             with open(self.db_path, "rb") as fh:
                 return fh.read()
+
+    def delete_item(self, kind, key):
+        with self.lock:
+            self.conn.execute(
+                "DELETE FROM items WHERE kind=? AND key=?", (kind, str(key)))
+            self.conn.commit()
+
+    # -- decisions (user triage overrides, keyed by decision key) ----------
+    def put_decision(self, kind, key, decision):
+        with self.lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO decisions VALUES (?,?,?,?)",
+                (kind, str(key), json.dumps(decision, ensure_ascii=False), time.time()))
+            self.conn.commit()
+
+    def get_decision(self, kind, key):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT decision FROM decisions WHERE kind=? AND key=?",
+                (kind, str(key))).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return None
+
+    def load_decisions(self, kind):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT key, decision FROM decisions WHERE kind=?", (kind,)).fetchall()
+        out = {}
+        for key, payload in rows:
+            try:
+                out[key] = json.loads(payload)
+            except ValueError:
+                continue
+        return out
+
+    def delete_decision(self, kind, key):
+        with self.lock:
+            self.conn.execute(
+                "DELETE FROM decisions WHERE kind=? AND key=?", (kind, str(key)))
+            self.conn.commit()
+
+    # -- ranked candidates (persisted per item) ------------------------------
+    def put_candidates(self, kind, key, candidates):
+        with self.lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO candidates VALUES (?,?,?,?)",
+                (kind, str(key), json.dumps(candidates, ensure_ascii=False), time.time()))
+            self.conn.commit()
+
+    def get_candidates(self, kind, key):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT candidates FROM candidates WHERE kind=? AND key=?",
+                (kind, str(key))).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return None
+
+    # -- action log (quarantine etc., for undo) --------------------------------
+    def log_action(self, kind, detail):
+        with self.lock:
+            cur = self.conn.execute(
+                "INSERT INTO actions(kind, detail, created_at) VALUES (?,?,?)",
+                (kind, json.dumps(detail, ensure_ascii=False), time.time()))
+            self.conn.commit()
+            return cur.lastrowid
+
+    def get_action(self, action_id):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT kind, detail FROM actions WHERE id=?", (action_id,)).fetchone()
+        if not row:
+            return None
+        try:
+            return row[0], json.loads(row[1])
+        except ValueError:
+            return None
+
+    def update_action(self, action_id, detail):
+        with self.lock:
+            self.conn.execute(
+                "UPDATE actions SET detail=? WHERE id=?",
+                (json.dumps(detail, ensure_ascii=False), action_id))
+            self.conn.commit()
 
     def close(self):
         with self.lock:

@@ -715,6 +715,152 @@ class WebApiTests(unittest.TestCase):
             web.TOKEN = old_token
             web.engine.all_results = old_rows
 
+    def test_45_classifier_buckets(self):
+        base = {"matched": "Film (2020)", "needs_review": False,
+                "match_confidence": 95, "on_streaming": True,
+                "streaming_names": ["Netflix"], "rent_buy_names": [],
+                "providers": "Subscription: Netflix", "resolution": "1080p"}
+        cfg = {"review_threshold": 70, "my_subscriptions": ["Netflix"],
+               "subscriptions_only": True}
+        self.assertEqual(web.classify_row(base, cfg)["decision"], "safe_to_delete")
+        unsub = dict(base, streaming_names=["Hulu"], providers="Subscription: Hulu")
+        self.assertEqual(web.classify_row(unsub, cfg)["decision"], "keep_local")
+        rent = dict(base, on_streaming=False, streaming_names=[],
+                    rent_buy_names=["Apple TV"], providers="Rent: Apple TV")
+        self.assertEqual(web.classify_row(rent, cfg)["decision"], "rent_or_buy")
+        low = dict(base, needs_review=True, match_confidence=40)
+        self.assertEqual(web.classify_row(low, cfg)["decision"], "needs_review")
+        locked = web.classify_row(base, cfg, {"locked": True})
+        self.assertEqual(locked["decision"], "keep_local")
+        err = dict(base, providers="TMDb error (429)")
+        self.assertEqual(web.classify_row(err, cfg)["decision"], "error")
+        fourk = dict(base, resolution="4K")
+        self.assertIn("4K", web.classify_row(fourk, cfg)["quality_warning"])
+        # All-services mode: unsubscribed streaming still counts as safe
+        self.assertEqual(
+            web.classify_row(unsub, dict(cfg, subscriptions_only=False))["decision"],
+            "safe_to_delete")
+
+    def test_46_decisions_and_candidates(self):
+        old_rows = web.engine.all_results
+        path = r"C:\v\Film (2020).mkv"
+        row = {"filepath": path, "title": "Film", "matched": "Film (2020)",
+               "type": "Film", "year": "2020", "providers": "Subscription: Netflix",
+               "provider_names": ["Netflix"], "streaming_names": ["Netflix"],
+               "rent_buy_names": [], "on_streaming": True, "tmdb_id": 42,
+               "match_confidence": 95, "needs_review": False, "file_size": 100,
+               "service_links": {}, "poster_path": "", "runtime": 100}
+        web.engine.all_results = [dict(row)]
+        web.engine.search_candidates = lambda *a, **k: [
+            {"id": 42, "title": "Film", "year": "2020", "confidence": 95,
+             "poster_path": "/p.jpg"},
+            {"id": 43, "title": "Film Returns", "year": "2021", "confidence": 60,
+             "poster_path": ""}]
+        web.engine._cached_provider = lambda *a, **k: {
+            "description": "Subscription: Netflix", "streaming": True,
+            "names": ["Netflix"], "streaming_names": ["Netflix"],
+            "rent_buy_names": [], "url": "https://tmdb.example/watch", "region": "GB"}
+        try:
+            data = self.client.get(
+                "/api/candidates?library=video&path=" + path).get_json()
+            self.assertEqual(len(data["candidates"]), 2)
+            self.assertEqual(data["candidates"][0]["id"], "42")
+            self.assertTrue(data["candidates"][0]["offers"])
+
+            r = self.client.post("/api/decisions", json={
+                "library": "video", "paths": [path], "decision": "keep_local"})
+            self.assertEqual(r.get_json()["updated"], 1)
+            rows = self.client.get("/api/results?library=video").get_json()
+            self.assertTrue(rows[0]["user_locked"])
+            self.assertEqual(rows[0]["decision"], "keep_local")
+
+            r = self.client.post("/api/decisions/reject", json={
+                "library": "video", "path": path, "candidate_id": "42"})
+            self.assertTrue(r.get_json()["ok"])
+            data = self.client.get(
+                "/api/candidates?library=video&path=" + path).get_json()
+            self.assertNotIn("42", [c["id"] for c in data["candidates"]])
+            rows = self.client.get("/api/results?library=video").get_json()
+            self.assertEqual(rows[0]["decision"], "needs_review")
+        finally:
+            web.engine.all_results = old_rows
+            for attr in ("search_candidates", "_cached_provider"):
+                if attr in web.engine.__dict__:
+                    del web.engine.__dict__[attr]
+
+    def test_47_quarantine_lifecycle(self):
+        folder = os.path.join(BASE, "quarantine_test")
+        os.makedirs(folder, exist_ok=True)
+        target = os.path.join(folder, "film.mkv")
+        with open(target, "wb") as fh:
+            fh.write(b"x" * 1234)
+        r = self.client.post("/api/quarantine", json={"paths": [target]})
+        data = r.get_json()
+        self.assertTrue(data["dry_run"])
+        self.assertEqual(data["bytes"], 1234)
+        self.assertTrue(os.path.exists(target))
+        r = self.client.post("/api/quarantine",
+                             json={"paths": [target], "confirm": True})
+        data = r.get_json()
+        self.assertEqual(data["count"], 1)
+        self.assertFalse(os.path.exists(target))
+        r = self.client.post("/api/quarantine/undo",
+                             json={"action_id": data["action_id"]})
+        self.assertEqual(r.get_json()["restored"], 1)
+        self.assertTrue(os.path.exists(target))
+
+    def test_48_report_pdf_and_selected_export(self):
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{
+            "filepath": r"C:\music\song.mp3", "title": "Song", "matched": "Song",
+            "type": "Music", "artist": "Artist", "album": "Album", "year": "2020",
+            "duration_sec": 180, "file_size": 1000, "match_confidence": 100,
+            "needs_review": False, "on_streaming": True,
+            "streaming_names": ["Spotify"], "provider_names": ["Spotify"],
+            "rent_buy_names": [], "providers": "Spotify", "last_seen": "2026-12-01T10:00:00"}]
+        try:
+            data = self.client.get("/api/report?library=music").get_json()
+            self.assertEqual(data["buckets"]["safe_to_delete"]["count"], 1)
+            self.assertEqual(data["reclaimable_bytes"], 1000)
+            r = self.client.get("/api/report/pdf?library=music")
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.data.startswith(b"%PDF"))
+            self.assertIn(b"SAFE_TO_DELETE", r.data)
+            r = self.client.post("/api/export/selected", json={
+                "library": "music", "paths": [r"C:\music\song.mp3"]})
+            self.assertEqual(r.status_code, 200)
+            self.assertIn("Song", r.get_data(as_text=True))
+        finally:
+            web.MUSIC_ROWS = old_rows
+
+    def test_49_recheck_bypasses_cache(self):
+        folder = os.path.join(BASE, "recheck_music")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "Artist - Title.mp3")
+        with open(path, "wb") as fh:
+            fh.write(b"audio" * 10)
+        calls = {"n": 0}
+        old_deezer = web.deezer_track_search
+        web.deezer_track_search = lambda l: (
+            calls.__setitem__("n", calls["n"] + 1) or [{
+                "title": "Title", "artist": "Artist", "album": "",
+                "duration_sec": 10, "year": 2020, "url": "https://deezer.example/1",
+                "external_id": "1", "artwork_url": "", "preview_url": "", "isrc": ""}])
+        cfg = {"library_kind": "music", "folder": folder, "region": "GB",
+               "workers": 1, "exclude_keywords": "", "use_spotify": False,
+               "use_youtube_music": False, "use_deezer": True,
+               "use_apple_music": False, "use_musicbrainz": False}
+        try:
+            web.scan_library_worker("music", cfg)
+            first_calls = calls["n"]
+            self.assertGreaterEqual(first_calls, 1)
+            r = self.client.post("/api/recheck",
+                                 json={"library": "music", "paths": [path], "cfg": cfg})
+            self.assertEqual(r.get_json()["updated"], 1)
+            self.assertGreater(calls["n"], first_calls)
+        finally:
+            web.deezer_track_search = old_deezer
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
