@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -2445,6 +2445,8 @@ def collect_library_files(cfg, kind):
                 folded = path.lower()
                 if not any(word in folded for word in keywords):
                     files.append(path)
+                    if len(files) % 200 == 0:
+                        _collect_progress(len(files), root)
     return sorted(files)
 
 
@@ -2744,9 +2746,15 @@ def scan_pipeline(adapter, cfg):
 
         with STATE_LOCK:
             STATE["stage"] = "collect"
+            STATE["message"] = "Collecting files…"
+        publish_state()
         files = adapter.collect(cfg)
         with STATE_LOCK:
             STATE["stage"] = "prepare"
+            STATE.update(
+                current=len(files), total=len(files),
+                message=f"Found {len(files)} file(s) — preparing…")
+        publish_state()
         units = adapter.prepare(files, cfg)
         with STATE_LOCK:
             STATE["stage"] = "process"
@@ -2809,6 +2817,15 @@ def scan_library_worker(kind, cfg):
 # ---------------------------------------------------------------------------
 # Scanning
 # ---------------------------------------------------------------------------
+def _collect_progress(found, folder):
+    """Publish collect-stage progress so long folder walks are visible."""
+    with STATE_LOCK:
+        STATE.update(
+            current=found, filename=os.path.basename(str(folder).rstrip("\\/")),
+            message=f"Collecting files… {found} found")
+    publish_state("progress")
+
+
 def collect_files(cfg):
     source = cfg.get("source", "Folder")
     keywords = [
@@ -2830,6 +2847,8 @@ def collect_files(cfg):
                 folded = path.lower()
                 if not any(word in folded for word in keywords):
                     files.append(path)
+                    if len(files) % 200 == 0:
+                        _collect_progress(len(files), root)
     return sorted(files)
 
 

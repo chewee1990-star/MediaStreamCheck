@@ -1089,6 +1089,24 @@ class WebApiTests(unittest.TestCase):
         for theme in ("glass", "industrial", "blueprint"):
             self.assertIn(f'data-theme="{theme}"', css)
 
+    def test_58_scan_progress_publishing(self):
+        folder = os.path.join(BASE, "collect_progress")
+        os.makedirs(folder, exist_ok=True)
+        for i in range(205):
+            open(os.path.join(folder, f"Film{i:03d}.mkv"), "wb").close()
+        files = web.collect_files({"source": "Folder", "folder": folder,
+                                   "exclude_keywords": ""})
+        self.assertEqual(len(files), 205)
+        # Collect progress is published to STATE every 200 files found.
+        self.assertGreaterEqual(web.STATE["current"], 200)
+        self.assertIn("Collecting files", web.STATE["message"])
+        js = open(os.path.join(ROOT, "source", "static", "app.js"),
+                  encoding="utf-8").read()
+        tpl = open(os.path.join(ROOT, "source", "templates", "index.html"),
+                   encoding="utf-8").read()
+        self.assertIn("/api/status", js)  # poll fallback keeps UI fresh
+        self.assertIn("scanProgressLine", tpl)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

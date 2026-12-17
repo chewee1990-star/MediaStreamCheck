@@ -433,9 +433,9 @@
           <div class="card" id="scanPanelCard">
               <h2>Scan progress</h2>
               <ol class="scan-stages">
-                <li id="scanStage1">1. Scanning files</li>
-                <li id="scanStage2">2. Grouping &amp; fingerprinting</li>
-                <li id="scanStage3">3. Checking streaming availability</li>
+                <li id="scanStage1">Scanning files</li>
+                <li id="scanStage2">Grouping &amp; fingerprinting</li>
+                <li id="scanStage3">Checking streaming availability</li>
               </ol>
               <div class="scan-counters">
                 <span>Found <b id="scanFound">0</b></span>
@@ -443,6 +443,11 @@
                 <span>Needs review <b id="scanReview">0</b></span>
                 <span>Errors <b id="scanErrors">0</b></span>
               </div>
+              <div
+                class="muted mono"
+                id="scanProgressLine"
+                style="font-size: 11px; min-height: 14px"
+              ></div>
               <button
                 class="btn primary sm"
                 id="continueReviewBtn"
@@ -544,7 +549,7 @@
                 ><span class="rail-label">Shortcuts</span>
               </button>
               <span class="muted rail-label" id="appVersion"
-                >StreamCheck v3.0.0</span
+                >StreamCheck v3.0.1</span
               >
             </div>
           </nav>

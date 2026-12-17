@@ -447,10 +447,30 @@ function updateScanPanel(s) {
     const el = $(id);
     if (el) el.textContent = v;
   };
-  set("scanFound", s.scanning ? s.total || 0 : stats.total || 0);
+  set("scanFound", s.scanning ? s.total || s.current || stats.total || 0 : stats.total || 0);
   set("scanMatched", stats.matched || 0);
   set("scanReview", stats.review || 0);
   set("scanErrors", stats.errors || 0);
+  const line = $("scanProgressLine");
+  if (line) {
+    if (s.scanning) {
+      const stageLabel =
+        { collect: "Scanning files", prepare: "Grouping & fingerprinting", process: "Checking streaming availability" }[
+          s.stage || ""
+        ] || "Working";
+      let elapsed = "";
+      const startedMs = s.started ? Date.parse(s.started) : NaN;
+      if (!Number.isNaN(startedMs)) {
+        const secs = Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
+        elapsed = ` · ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+      }
+      line.textContent = `${stageLabel} · ${s.current || 0}/${s.total || "…"} · ${s.filename || ""}${elapsed}`;
+    } else if (s.finished) {
+      line.textContent = `Last scan finished ${String(s.finished).slice(11, 19)}`;
+    } else {
+      line.textContent = "";
+    }
+  }
   const btn = $("continueReviewBtn");
   if (btn)
     btn.style.display =
@@ -2467,6 +2487,9 @@ async function doScan() {
   $("scanBtn").textContent = "Cancel Scan";
   $("scanBtn").onclick = stopScan;
   $("pauseBtn").style.display = "inline-block";
+  $("status").textContent = "Starting scan…";
+  const line = $("scanProgressLine");
+  if (line) line.textContent = "Starting scan…";
   toast("Scan started");
 }
 async function stopScan() {
@@ -2574,6 +2597,22 @@ function connectEvents() {
     } catch (_) {}
   });
   es.onerror = () => {};
+  // Fallback poll: if the SSE stream stalls (stale tab, proxy buffering),
+  // refresh scan progress from /api/status every 5 seconds.
+  setInterval(async () => {
+    try {
+      const s = await api("/api/status");
+      if (
+        s &&
+        (!lastState ||
+          s.scanning !== lastState.scanning ||
+          s.current !== lastState.current ||
+          s.stage !== lastState.stage ||
+          s.message !== lastState.message)
+      )
+        applyState(s);
+    } catch (_) {}
+  }, 5000);
 }
 // --- Setup wizard: guided credential entry with live tests ---
 let wizStep = 0;
