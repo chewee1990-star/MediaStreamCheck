@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "3.2.1"
+APP_VERSION = "3.2.2"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -5113,7 +5113,16 @@ def open_item():
     data = request.get_json(force=True)
     target, kind = data.get("target", ""), data.get("kind", "url")
     try:
-        if kind in ("file", "folder") and os.path.exists(target):
+        if kind == "folder" and os.path.exists(target):
+            # Open the containing folder in the file manager, with the file
+            # selected when the target is a file (Windows Explorer /select).
+            abspath = os.path.abspath(target)
+            folder = abspath if os.path.isdir(abspath) else os.path.dirname(abspath)
+            if sys.platform == "win32" and os.path.isfile(abspath):
+                subprocess.Popen(["explorer.exe", f"/select,{abspath}"])
+            else:
+                os.startfile(folder)
+        elif kind == "file" and os.path.exists(target):
             os.startfile(target)
         elif kind == "url" and target:
             webbrowser.open(target)

@@ -1681,10 +1681,10 @@ function wireInspectorActions(r) {
   on("inspDelete", () => openDelete([r.filepath]));
   on("inspRematch", () => rematchRow(r));
   on("inspFolder", () =>
-    openTarget(r.filepath, libraryKind === "audiobook" ? "folder" : "file"),
+    openTarget(r.filepath, "folder"),
   );
   on("inspFolderBtn", () =>
-    openTarget(r.filepath, libraryKind === "audiobook" ? "folder" : "file"),
+    openTarget(r.filepath, "folder"),
   );
   on("inspRecheck", () => recheckPaths([r.filepath]));
   on("inspCopy", () => copyPath(r.filepath));
@@ -1746,7 +1746,7 @@ function renderInspector(r) {
     const f2 = $("inspFolder2");
     if (f2)
       f2.onclick = () =>
-        openTarget(r.filepath, libraryKind === "audiobook" ? "folder" : "file");
+        openTarget(r.filepath, "folder");
     return;
   }
   if (bucket === "needs_review") {
@@ -2173,7 +2173,8 @@ const PLOT_METRICS = [
   ["year", "Year"],
 ];
 let analyserPoints = [],
-  analyserGeom = null;
+  analyserGeom = null,
+  anaSelected = new Set();
 function fmtMetric(v, m) {
   if (m === "duration_sec") return fmtDuration(v);
   if (m === "file_size") return fmtBytes(v);
@@ -2324,15 +2325,26 @@ async function loadAnalyserFiles(dim, value, chip) {
   );
   const label =
     (ANALYSIS_DIMS.find(([k]) => k === dim) || [])[1] || dim;
+  anaSelected = new Set();
   box.innerHTML =
-    `<p><b>${esc(label)}: ${esc(value)}</b> — ${d.total} file(s)</p>
+    `<p><b>${esc(label)}: ${esc(value)}</b> — ${d.total} file(s)
+     <button class="btn sm ghost" id="analyserTopBtn" type="button">↑ Back to top</button></p>
+     <div id="anaBulkBar" class="bulkbar" hidden>
+       <span id="anaBulkCount">0 selected</span>
+       <button class="btn sm" id="anaBulkPlay" type="button">▶ Play first</button>
+       <button class="btn sm" id="anaBulkReview" type="button">Review first</button>
+       <button class="btn sm" id="anaBulkProbe" type="button">Probe</button>
+       <button class="btn sm" id="anaBulkExport" type="button">Export CSV</button>
+       <button class="btn sm danger" id="anaBulkQuarantine" type="button">Quarantine</button>
+       <button class="btn sm danger" id="anaBulkDelete" type="button">Delete</button>
+     </div>
      <div id="analyserPlayer" hidden><audio id="analyserAudio" class="player" controls preload="metadata"></audio><p class="muted" id="analyserAudioLabel" style="font-size:11px"></p></div>` +
     (d.files.length
-      ? `<table><thead><tr><th>Title</th><th>Size</th><th>Codec</th><th>Resolution</th><th>Duration</th><th>Bitrate</th><th>Quality</th><th></th></tr></thead><tbody>` +
+      ? `<table><thead><tr><th><input type="checkbox" id="anaCheckAll" aria-label="Select all listed files"></th><th>Title</th><th>Size</th><th>Codec</th><th>Resolution</th><th>Duration</th><th>Bitrate</th><th>Quality</th><th></th></tr></thead><tbody>` +
         d.files
           .map(
             (f) =>
-              `<tr><td>${esc(f.title || "")}<div class="mono" style="font-size:10px;color:var(--muted);overflow-wrap:anywhere">${esc(f.filepath)}</div></td><td class="mono">${fmtBytes(f.file_size)}</td><td>${esc(f.codec || f.container || "—")}</td><td>${esc(f.resolution || "—")}</td><td class="mono">${fmtDuration(f.duration_sec)}</td><td class="mono">${f.bitrate_bps ? fmtMetric(f.bitrate_bps, "bitrate_bps") : "—"}</td><td class="mono">${f.quality_score}</td><td style="white-space:nowrap"><button class="btn sm ghost" data-play="${esc(f.filepath)}" title="Play preview">▶ Play</button> <button class="btn sm ghost" data-openfile="${esc(f.filepath)}">Review</button></td></tr>`,
+              `<tr><td><input type="checkbox" class="ana-check" data-path="${esc(f.filepath)}" aria-label="Select ${esc(f.title || "")}"></td><td>${esc(f.title || "")}<div class="mono" style="font-size:10px;color:var(--muted);overflow-wrap:anywhere">${esc(f.filepath)}</div></td><td class="mono">${fmtBytes(f.file_size)}</td><td>${esc(f.codec || f.container || "—")}</td><td>${esc(f.resolution || "—")}</td><td class="mono">${fmtDuration(f.duration_sec)}</td><td class="mono">${f.bitrate_bps ? fmtMetric(f.bitrate_bps, "bitrate_bps") : "—"}</td><td class="mono">${f.quality_score}</td><td style="white-space:nowrap"><button class="btn sm ghost" data-play="${esc(f.filepath)}" title="Play preview">▶ Play</button> <button class="btn sm ghost" data-openfile="${esc(f.filepath)}">Review</button></td></tr>`,
           )
           .join("") +
         `</tbody></table>${d.total > d.files.length ? `<p class="muted">Showing first ${d.files.length} of ${d.total}.</p>` : ""}`
@@ -2346,6 +2358,83 @@ async function loadAnalyserFiles(dim, value, chip) {
   box.querySelectorAll("[data-play]").forEach((b) => {
     b.onclick = () => playAnalyserFile(b.dataset.play, b);
   });
+  const topBtn = $("analyserTopBtn");
+  if (topBtn)
+    topBtn.onclick = () =>
+      $("utilityView")?.scrollTo({ top: 0, behavior: "smooth" });
+  const syncAnaBulk = () => {
+    const bar = $("anaBulkBar");
+    if (!bar) return;
+    bar.hidden = anaSelected.size === 0;
+    $("anaBulkCount").textContent = `${anaSelected.size} selected`;
+  };
+  box.querySelectorAll(".ana-check").forEach((c) => {
+    c.onchange = () => {
+      c.checked ? anaSelected.add(c.dataset.path) : anaSelected.delete(c.dataset.path);
+      syncAnaBulk();
+    };
+  });
+  const checkAll = $("anaCheckAll");
+  if (checkAll)
+    checkAll.onchange = () => {
+      box.querySelectorAll(".ana-check").forEach((c) => {
+        c.checked = checkAll.checked;
+        checkAll.checked ? anaSelected.add(c.dataset.path) : anaSelected.delete(c.dataset.path);
+      });
+      syncAnaBulk();
+    };
+  const firstSelected = () => [...anaSelected][0];
+  const on = (id, fn) => {
+    const b = $(id);
+    if (b) b.onclick = fn;
+  };
+  on("anaBulkPlay", () => {
+    const p = firstSelected();
+    if (p) playAnalyserFile(p, null);
+  });
+  on("anaBulkReview", () => {
+    const p = firstSelected();
+    if (p) {
+      closeUtility();
+      drillToQueue("all", p);
+    }
+  });
+  on("anaBulkProbe", async () => {
+    if (!anaSelected.size) return;
+    toast(`Probing ${anaSelected.size} file(s)…`);
+    try {
+      const r = await api("/api/analysis/probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ library: libraryKind, paths: [...anaSelected] }),
+      });
+      toast(`Probed ${r.probed} file(s), ${r.failed} failed`);
+      showAnalyser();
+    } catch (e) {
+      toast("Probe failed: " + e.message);
+    }
+  });
+  on("anaBulkExport", async () => {
+    if (!anaSelected.size) return;
+    const resp = await fetch("/api/export/selected", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+      body: JSON.stringify({ paths: [...anaSelected], library: libraryKind, fmt: "csv" }),
+    });
+    if (!resp.ok) {
+      toast("Export failed");
+      return;
+    }
+    const blob = await resp.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `streamcheck-${libraryKind}-analyser.csv`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  on("anaBulkQuarantine", () => openQuarantine([...anaSelected]));
+  on("anaBulkDelete", () => openDelete([...anaSelected]));
+  syncAnaBulk();
   // The panel lives below the dashboard grid — scroll it into view so the
   // selection visibly takes effect, and flash it briefly.
   box.scrollIntoView({ behavior: "smooth", block: "start" });

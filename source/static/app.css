@@ -1341,8 +1341,6 @@ video.player {
   background: var(--surface2);
 }
 .analyser-files {
-  max-height: 300px;
-  overflow: auto;
   margin-top: 10px;
   scroll-margin-top: 12px;
   transition: outline-color 0.4s ease;
@@ -1515,6 +1513,11 @@ body[data-step="2"].utility-open #workspaceView {
   align-items: center;
   gap: 12px;
   margin-bottom: 14px;
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  padding: 6px 0;
+  z-index: 5;
 }
 .utility-head h2 {
   margin: 0;

@@ -1372,6 +1372,34 @@ class WebApiTests(unittest.TestCase):
         finally:
             web.MUSIC_ROWS = old_rows
 
+    def test_68_open_folder_and_analyser_bulk_hooks(self):
+        # "folder" opens Explorer with the file selected (Windows).
+        target = os.path.join(BASE, "open_me.mp3")
+        with open(target, "wb") as fh:
+            fh.write(b"x")
+        calls = []
+        old_popen = web.subprocess.Popen
+        web.subprocess.Popen = lambda args, **k: calls.append(args)
+        try:
+            r = self.client.post("/api/open", json={
+                "target": target, "kind": "folder"})
+            self.assertTrue(r.get_json()["ok"])
+            if web.sys.platform == "win32":
+                self.assertEqual(calls[0][0], "explorer.exe")
+                self.assertIn("/select,", calls[0][1])
+                self.assertIn(target, calls[0][1])
+        finally:
+            web.subprocess.Popen = old_popen
+        js = open(os.path.join(ROOT, "source", "static", "app.js"),
+                  encoding="utf-8").read()
+        css = open(os.path.join(ROOT, "source", "static", "app.css"),
+                   encoding="utf-8").read()
+        self.assertIn("anaBulkBar", js)
+        self.assertIn("ana-check", js)
+        self.assertIn("analyserTopBtn", js)
+        # Results panel is no longer a nested scroll trap.
+        self.assertNotIn("max-height: 300px", css)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
