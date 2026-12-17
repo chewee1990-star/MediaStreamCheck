@@ -280,9 +280,6 @@ class WebApiTests(unittest.TestCase):
         # Regression: parallel workers writing deezer/musicbrainz.json used to
         # fail with WinError 5/32 and lose entries (shared .tmp + no lock).
         import threading
-        old_dir = web.LOOKUP_DIR
-        web.LOOKUP_DIR = os.path.join(BASE, "lookups_concurrent")
-        os.makedirs(web.LOOKUP_DIR, exist_ok=True)
         errors = []
 
         def worker(n):
@@ -298,13 +295,13 @@ class WebApiTests(unittest.TestCase):
             thread.start()
         for thread in threads:
             thread.join()
-        try:
-            self.assertEqual(errors, [])
-            with open(os.path.join(web.LOOKUP_DIR, "deezer.json"),
-                      encoding="utf-8") as fh:
-                self.assertEqual(len(json.load(fh)), 90)
-        finally:
-            web.LOOKUP_DIR = old_dir
+        self.assertEqual(errors, [])
+        # All 90 entries survive in the DB (no lost updates), not just memory:
+        web._LOOKUP_MEM.get("deezer", {}).clear()
+        for n in range(6):
+            for i in range(15):
+                self.assertEqual(
+                    web.lookup_cache("deezer", f"k-{n}-{i}"), {"v": i})
 
     def test_26_frontend_assets(self):
         for path, needle in (("/static/app.js", b"loadResults"),
@@ -380,6 +377,89 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(adapter.kind, kind)
             self.assertTrue(callable(adapter.process))
             self.assertTrue(callable(adapter.collect))
+
+    def test_29_isrc_short_circuit(self):
+        calls = {"itunes": 0}
+        old = (web.deezer_track_search, web.itunes_track_search)
+        web.deezer_track_search = lambda l: [{
+            "title": "One More Time", "artist": "Daft Punk", "album": "Discovery",
+            "duration_sec": 320, "year": 2001, "url": "https://deezer.example/1",
+            "external_id": "1", "artwork_url": "", "preview_url": "",
+            "isrc": "GBDUW0000053"}]
+
+        def fake_itunes(l, cfg):
+            calls["itunes"] += 1
+            return []
+
+        web.itunes_track_search = fake_itunes
+        item = {"title": "One More Time", "artist": "Daft Punk",
+                "duration_sec": 320, "isrc": "GBDUW0000053"}
+        cfg = {"use_spotify": False, "use_youtube_music": False,
+               "use_deezer": True, "use_apple_music": True,
+               "use_musicbrainz": False, "short_circuit_isrc": True}
+        try:
+            result = web.run_providers("music", item, cfg)
+            self.assertEqual(calls["itunes"], 0)
+            self.assertIn("Deezer", [h["name"] for h in result["hits"]])
+            self.assertTrue(any("ISRC" in n for n in result["notes"]))
+            web.run_providers("music", item, dict(cfg, short_circuit_isrc=False))
+            self.assertEqual(calls["itunes"], 1)
+        finally:
+            web.deezer_track_search, web.itunes_track_search = old
+
+    def test_30_pagination(self):
+        old_rows = web.engine.all_results
+        web.engine.all_results = [
+            {"filepath": f"C:\\v\\{i}.mkv", "title": f"T{i}", "matched": f"T{i}",
+             "type": "Film", "providers": "", "provider_names": [],
+             "streaming_names": [], "on_streaming": False}
+            for i in range(5)]
+        try:
+            data = self.client.get(
+                "/api/results?library=video&limit=2&offset=2").get_json()
+            self.assertEqual(data["total"], 5)
+            self.assertEqual([r["title"] for r in data["rows"]], ["T2", "T3"])
+            data = self.client.get(
+                "/api/results?library=video&limit=-1&offset=4").get_json()
+            self.assertEqual(len(data["rows"]), 1)
+            self.assertEqual(
+                self.client.get("/api/results?limit=abc").status_code, 400)
+        finally:
+            web.engine.all_results = old_rows
+
+    def test_31_audiobook_cache_first(self):
+        folder = os.path.join(BASE, "ab_cache", "Author", "Book")
+        os.makedirs(folder, exist_ok=True)
+        for name in ("01 - A.mp3", "02 - B.mp3"):
+            with open(os.path.join(folder, name), "wb") as fh:
+                fh.write(b"audio" * 20)
+        old_gb, old_ol = web.google_books_search, web.open_library_search
+        web.google_books_search = lambda *a, **k: []
+        web.open_library_search = lambda *a, **k: []
+        cfg = {"library_kind": "audiobook",
+               "folder": os.path.dirname(os.path.dirname(folder)),
+               "region": "GB", "workers": 1, "exclude_keywords": "",
+               "check_apple_books": False, "check_spotify_audiobooks": False}
+        try:
+            web.scan_library_worker("audiobook", cfg)
+            self.assertEqual(len(web.AUDIOBOOK_ROWS), 1)
+            self.assertGreaterEqual(web.DB.count_items("audiobook"), 1)
+            reads = []
+            old_read = web.read_audio_metadata
+
+            def counting(path):
+                reads.append(path)
+                return old_read(path)
+
+            web.read_audio_metadata = counting
+            try:
+                web.scan_library_worker("audiobook", cfg)
+            finally:
+                web.read_audio_metadata = old_read
+            self.assertEqual(len(web.AUDIOBOOK_ROWS), 1)
+            self.assertEqual(reads, [])
+        finally:
+            web.google_books_search, web.open_library_search = old_gb, old_ol
 
 
 if __name__ == "__main__":

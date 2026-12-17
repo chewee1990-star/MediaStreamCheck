@@ -43,6 +43,7 @@ from flask import (
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import streamcheck_core as core  # noqa: E402
+from streamcheck_db import Storage  # noqa: E402
 
 try:
     from rapidfuzz import fuzz
@@ -87,6 +88,11 @@ LOOKUP_DIR = os.path.join(DATA_DIR, "lookups")
 IMDB_DIR = os.path.join(DATA_DIR, "imdb")
 os.makedirs(LOOKUP_DIR, exist_ok=True)
 os.makedirs(IMDB_DIR, exist_ok=True)
+DB = Storage(os.path.join(DATA_DIR, "streamcheck.db"))
+try:
+    DB.import_legacy_lookups(LOOKUP_DIR)
+except Exception:
+    pass
 
 app = Flask(__name__)
 
@@ -142,6 +148,23 @@ def load_config():
 
 def save_config(data):
     core._atomic_write_json(core.CONFIG_PATH, data, indent=2)
+
+
+def _db_put(kind, key, payload):
+    try:
+        DB.put_item(kind, key, payload)
+    except Exception:
+        pass
+
+
+def load_video_cache():
+    items = DB.load_items("video")
+    if items:
+        return items
+    legacy = load_cache()
+    if legacy:
+        DB.import_legacy_items("video", legacy)
+    return legacy
 
 
 def load_cache():
@@ -300,39 +323,34 @@ def add_error(message):
     publish_state()
 
 
+_LOOKUP_MEM = {}
+
+
 def lookup_cache(name, key, ttl=86400):
-    """Small JSON disk cache with TTL for third-party lookups."""
-    path = os.path.join(LOOKUP_DIR, f"{name}.json")
-    try:
-        with _lookup_lock(name):
-            with open(path, "r", encoding="utf-8") as fh:
-                store = json.load(fh)
-            entry = store.get(key) if isinstance(store, dict) else None
-            if entry and time.time() - entry.get("at", 0) < ttl:
-                return entry.get("value")
-    except (OSError, ValueError, TypeError):
-        pass
-    return None
+    """Provider lookup cache: in-memory hot layer over the SQLite lookups table."""
+    with _lookup_lock(name):
+        mem = _LOOKUP_MEM.setdefault(name, {})
+        hit = mem.get(key)
+        if hit is not None and time.time() - hit[0] < ttl:
+            return hit[1]
+        try:
+            value = DB.lookup_get(name, key, ttl)
+        except Exception:
+            return None
+        if value is not None:
+            mem[key] = (time.time(), value)
+        return value
 
 
 def lookup_cache_set(name, key, value):
-    """Read-modify-write under a per-file lock; failures here are never fatal
-    (the cache is an optimisation), so a locked file just skips the write
-    instead of failing the track being scanned."""
-    path = os.path.join(LOOKUP_DIR, f"{name}.json")
-    try:
-        with _lookup_lock(name):
-            try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    store = json.load(fh)
-                if not isinstance(store, dict):
-                    store = {}
-            except (OSError, ValueError):
-                store = {}
-            store[key] = {"at": time.time(), "value": value}
-            core._atomic_write_json(path, store)
-    except (OSError, TypeError, ValueError):
-        pass
+    """Store a lookup result.  Failures here are never fatal (the cache is an
+    optimisation), so a locked DB just skips the write."""
+    with _lookup_lock(name):
+        _LOOKUP_MEM.setdefault(name, {})[key] = (time.time(), value)
+        try:
+            DB.lookup_put(name, key, value)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -370,7 +388,7 @@ def build_engine():
 
 
 engine = build_engine()
-engine.scan_cache = load_cache()
+engine.scan_cache = load_video_cache()
 ORIGINAL_SEARCH_CANDIDATES = engine.search_candidates
 ORIGINAL_REQUEST = engine._request_with_retry
 
@@ -1523,6 +1541,13 @@ def run_providers(kind, item, cfg, ctx=None, roles=("provider", "crosscheck")):
             "matched_title": best.get("title", ""),
             "matched_artist": best.get("artist", ""),
         })
+        if kind == "music" and cfg.get("short_circuit_isrc", True) \
+                and not best.get("direct"):
+            item_isrc = re.sub(r"[^A-Z0-9]", "", str(item.get("isrc", "")).upper())
+            cand_isrc = re.sub(r"[^A-Z0-9]", "", str(best.get("isrc", "")).upper())
+            if item_isrc and cand_isrc and item_isrc == cand_isrc:
+                notes.append("Exact ISRC match — remaining services skipped")
+                break
     return {"hits": hits, "tried": tried, "notes": notes}
 
 
@@ -2330,7 +2355,8 @@ def match_comic(meta, cfg):
 def _provider_fingerprint(cfg, kind):
     keys = {
         "music": ["use_spotify", "use_youtube_music", "use_deezer",
-                  "use_apple_music", "use_musicbrainz", "spotify_market", "region"],
+                  "use_apple_music", "use_musicbrainz", "spotify_market", "region",
+                  "short_circuit_isrc"],
         "audiobook": ["check_audible", "check_spotify_audiobooks", "check_apple_books",
                       "check_google_books", "check_kindle", "check_kobo", "region"],
         "comic": ["check_kindle_comics", "check_google_play_books", "check_kobo_comics",
@@ -2569,19 +2595,25 @@ def _library_signature(paths):
 
 
 def _load_library_cache(kind):
-    path = cache_path_for_kind(kind)
+    items = DB.load_items(kind)
+    if items:
+        return items
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
+        with open(cache_path_for_kind(kind), "r", encoding="utf-8") as fh:
+            legacy = json.load(fh)
+        if not isinstance(legacy, dict):
+            legacy = {}
     except (OSError, ValueError):
-        return {}
+        legacy = {}
+    if legacy:
+        DB.import_legacy_items(kind, legacy)
+    return legacy
 
 
 def _save_library_cache(kind):
     try:
-        core._atomic_write_json(cache_path_for_kind(kind), cache_for_kind(kind))
-    except OSError as exc:  # a locked cache file must not fail a completed scan
+        DB.sync_items(kind, cache_for_kind(kind))
+    except Exception as exc:  # a locked DB must not fail a completed scan
         add_error(f"Could not save {kind} cache: {exc}")
 
 
@@ -2611,6 +2643,7 @@ def process_music_file(path, cfg):
             "version": MUSIC_CACHE_VERSION, "signature": signature,
             "fingerprint": fingerprint, "row": row,
         }
+        _db_put("music", path, cache[path])
     return row
 
 
@@ -2641,6 +2674,7 @@ def process_audiobook_book(book, cfg):
         "version": MUSIC_CACHE_VERSION, "signature": signature,
         "fingerprint": fingerprint, "row": row,
     }
+    _db_put("audiobook", key, cache[key])
     return row
 
 
@@ -2670,6 +2704,7 @@ def process_comic_file(path, cfg):
             "version": MUSIC_CACHE_VERSION, "signature": signature,
             "fingerprint": fingerprint, "row": row,
         }
+        _db_put("comic", path, cache[path])
     return row
 
 
@@ -2822,10 +2857,64 @@ def _cached_rows_for_kind(kind):
     return rows
 
 
+def _cache_reusable(entry, signature, fingerprint):
+    return (
+        isinstance(entry, dict)
+        and entry.get("version") == MUSIC_CACHE_VERSION
+        and entry.get("signature") == signature
+        and entry.get("fingerprint") == fingerprint
+        and isinstance(entry.get("row"), dict)
+    )
+
+
 def _audiobook_prepare(files, cfg):
-    metas = [read_audio_metadata(p) for p in files]
-    return [Item("audiobook", b["filepath"], b["filepath"], b, files=b["files"])
-            for b in group_audiobooks(metas, cfg.get("folder", ""))]
+    """Group chapter files into books, reading tags only for uncached books.
+
+    Multi-file folders are grouped by directory; unchanged books (signature
+    match in AUDIOBOOK_CACHE) skip metadata reads entirely.  Single files
+    keep the album/ASIN grouping behaviour of group_audiobooks.
+    """
+    fingerprint = _provider_fingerprint(cfg, "audiobook")
+    by_parent = {}
+    for path in files:
+        by_parent.setdefault(os.path.dirname(path), []).append(path)
+
+    units = []
+    uncached_singles = []
+    for parent, group_files in by_parent.items():
+        if len(group_files) >= 2:
+            signature = _library_signature(group_files)
+            entry = AUDIOBOOK_CACHE.get(parent)
+            if _cache_reusable(entry, signature, fingerprint):
+                units.append(Item(
+                    "audiobook", parent, parent,
+                    {"filepath": parent, "files": list(group_files), "metas": [],
+                     "title": entry["row"].get("title", "")},
+                    files=list(group_files)))
+            else:
+                metas = [read_audio_metadata(p) for p in group_files]
+                units.extend(
+                    Item("audiobook", b["filepath"], b["filepath"], b, files=b["files"])
+                    for b in group_audiobooks(metas, cfg.get("folder", "")))
+        else:
+            path = group_files[0]
+            signature = _library_signature([path])
+            entry = AUDIOBOOK_CACHE.get(path)
+            if _cache_reusable(entry, signature, fingerprint):
+                units.append(Item(
+                    "audiobook", path, path,
+                    {"filepath": path, "files": [path], "metas": [],
+                     "title": entry["row"].get("title", "")},
+                    files=[path]))
+            else:
+                uncached_singles.append(path)
+
+    if uncached_singles:
+        metas = [read_audio_metadata(p) for p in uncached_singles]
+        units.extend(
+            Item("audiobook", b["filepath"], b["filepath"], b, files=b["files"])
+            for b in group_audiobooks(metas, cfg.get("folder", "")))
+    return units
 
 
 def _reset_engine_caches(cfg):
@@ -2837,7 +2926,7 @@ def _reset_engine_caches(cfg):
 
 
 def _video_load_cache(cfg):
-    engine.scan_cache = load_cache()
+    engine.scan_cache = load_video_cache()
     engine.search_cache = {}
     engine.provider_cache = {}
     engine.detail_cache = {}
@@ -2898,6 +2987,9 @@ def _video_process(path, cfg, index, total):
             if isinstance(entry, dict) and isinstance(entry.get("row"), dict):
                 entry["row"]["match_explanation"] = explanation
         row["providers_list"] = tmdb_watch_hits_from_row(row)
+        entry = engine.scan_cache.get(path)
+        if isinstance(entry, dict):
+            _db_put("video", path, entry)
     return row
 
 
@@ -2912,8 +3004,8 @@ def _video_error_row(path, cfg, exc):
 
 def _save_video_cache():
     try:
-        core._atomic_write_json(core.CACHE_PATH, engine.scan_cache)
-    except OSError as exc:  # a locked cache file must not fail a completed scan
+        DB.sync_items("video", engine.scan_cache)
+    except Exception as exc:  # a locked DB must not fail a completed scan
         add_error(f"Could not save scan cache: {exc}")
 
 
@@ -3340,9 +3432,7 @@ def health_data(kind="video"):
             if r is not best:
                 reclaim += r.get("file_size", 0) or 0
     try:
-        age = datetime.fromtimestamp(
-            os.path.getmtime(cache_path_for_kind(kind))
-        ).strftime("%Y-%m-%d %H:%M")
+        age = datetime.fromtimestamp(os.path.getmtime(DB.db_path)).strftime("%Y-%m-%d %H:%M")
     except OSError:
         age = "n/a"
     streaming = sum(1 for r in rows if r.get("on_streaming"))
@@ -3478,7 +3568,7 @@ def get_config():
         "check_apple_books": True, "check_google_books": True,
         "check_kindle": True, "check_kobo": True,
         "check_kindle_comics": True, "check_google_play_books": True,
-        "check_kobo_comics": True, "comicvine_key": "",
+        "check_kobo_comics": True, "comicvine_key": "", "short_circuit_isrc": True,
     }
     for key, value in defaults.items():
         cfg.setdefault(key, value)
@@ -3664,7 +3754,20 @@ def clear():
 
 @app.route("/api/results")
 def results():
-    return jsonify(filtered_rows())
+    rows = filtered_rows()
+    if "limit" in request.args:
+        try:
+            limit = int(request.args.get("limit"))
+            offset = int(request.args.get("offset") or 0)
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "message": "limit/offset must be integers"}), 400
+        if limit < 0:
+            page = rows[offset:]
+        else:
+            page = rows[offset:offset + limit]
+        return jsonify({"rows": page, "total": len(rows),
+                        "limit": limit, "offset": offset})
+    return jsonify(rows)
 
 
 @app.route("/api/results/confirm", methods=["POST"])
@@ -3672,14 +3775,12 @@ def confirm_rows():
     paths = set((request.get_json(force=True) or {}).get("paths", []))
     count = 0
     stores = [
-        ("video", engine.all_results, engine.scan_cache, core.CACHE_PATH),
-        ("music", MUSIC_ROWS, MUSIC_CACHE, MUSIC_CACHE_PATH),
-        ("audiobook", AUDIOBOOK_ROWS, AUDIOBOOK_CACHE, AUDIOBOOK_CACHE_PATH),
-        ("comic", COMIC_ROWS, COMIC_CACHE, COMIC_CACHE_PATH),
+        ("video", engine.all_results, engine.scan_cache),
+        ("music", MUSIC_ROWS, MUSIC_CACHE),
+        ("audiobook", AUDIOBOOK_ROWS, AUDIOBOOK_CACHE),
+        ("comic", COMIC_ROWS, COMIC_CACHE),
     ]
-    changed_paths = set()
-    for kind_name, store_rows, cache, cache_path in stores:
-        kind_changed = False
+    for kind_name, store_rows, cache in stores:
         for row in store_rows:
             if row["filepath"] in paths:
                 row["needs_review"] = False
@@ -3688,11 +3789,8 @@ def confirm_rows():
                 if isinstance(entry, dict) and isinstance(entry.get("row"), dict):
                     entry["row"]["needs_review"] = False
                     entry["row"]["match_confidence"] = 100
+                    _db_put(kind_name, row["filepath"], entry)
                     count += 1
-                    kind_changed = True
-                    changed_paths.add(cache_path)
-        if kind_changed:
-            core._atomic_write_json(cache_path, cache)
     return jsonify({"ok": True, "confirmed": count})
 
 

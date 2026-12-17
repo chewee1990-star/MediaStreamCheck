@@ -14,7 +14,7 @@ touching your main Python installation's settings directory.
 | `source\StreamCheckWeb.py` | Flask + SSE web application (the supported UI) |
 | `source\templates\index.html` | Page template |
 | `source\static\app.js` / `app.css` | Frontend script and styles |
-| `tests\test_streamcheck_web.py` | API test suite (28 tests) |
+| `tests\test_streamcheck_web.py` | API test suite (31 tests) |
 
 This folder is the single canonical copy of the project and is version
 controlled with git (`data\` runtime files are git-ignored).
@@ -39,7 +39,7 @@ cd "C:\Users\joshw\Downloads\StreamCheck-Backup"
 
 py -3.11 RUN.py install    # install dependencies once
 py -3.11 RUN.py web        # web UI, opens browser
-py -3.11 RUN.py tests      # 28 API tests
+py -3.11 RUN.py tests      # 31 API tests
 py -3.11 RUN.py doctor     # check versions and paths
 ```
 
@@ -109,6 +109,7 @@ frontend renders every library from one config-driven view definition.
 - CSV / JSON / XLSX export
 
 Run `py -3.11 RUN.py tests` after any change to confirm the API still works.
+
 
 
 
