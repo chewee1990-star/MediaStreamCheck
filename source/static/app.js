@@ -617,7 +617,7 @@ async function loadConfig() {
     ? config.schedule_library
     : "video";
   $("notifyDone").checked = !!config.notify_done;
-  themeMode = ["Dark", "Light", "System"].includes(config.theme)
+  themeMode = ["Dark", "Light", "Glass", "Industrial", "Blueprint", "System"].includes(config.theme)
     ? config.theme
     : "Dark";
   applyTheme();
@@ -1364,6 +1364,48 @@ function copyPath(p) {
       .then(() => toast("Path copied"))
       .catch(() => toast("Copy failed"));
 }
+const PLATFORM_SEARCH = {
+  netflix: (t) => `https://www.netflix.com/search?q=${t}`,
+  "amazon prime video": (t) => `https://www.primevideo.com/search?k=${t}`,
+  "prime video": (t) => `https://www.primevideo.com/search?k=${t}`,
+  "disney plus": (t) => `https://www.disneyplus.com/search?q=${t}`,
+  "disney+": (t) => `https://www.disneyplus.com/search?q=${t}`,
+  "apple tv+": (t) => `https://tv.apple.com/search?term=${t}`,
+  "apple tv plus": (t) => `https://tv.apple.com/search?term=${t}`,
+  "apple tv": (t) => `https://tv.apple.com/search?term=${t}`,
+  itunes: (t) => `https://tv.apple.com/search?term=${t}`,
+  max: (t) => `https://play.max.com/search?q=${t}`,
+  "hbo max": (t) => `https://play.max.com/search?q=${t}`,
+  hulu: (t) => `https://www.hulu.com/search?q=${t}`,
+  "bbc iplayer": (t) => `https://www.bbc.co.uk/iplayer/search?q=${t}`,
+  itvx: (t) => `https://www.itvx.co.uk/search?query=${t}`,
+  "itv hub": (t) => `https://www.itvx.co.uk/search?query=${t}`,
+  "channel 4": (t) => `https://www.channel4.com/programmes/search?q=${t}`,
+  "all 4": (t) => `https://www.channel4.com/programmes/search?q=${t}`,
+  "paramount plus": (t) => `https://www.paramountplus.com/search?q=${t}`,
+  peacock: (t) => `https://www.peacocktv.com/search?q=${t}`,
+  crunchyroll: (t) => `https://www.crunchyroll.com/search?q=${t}`,
+  mubi: (t) => `https://mubi.com/search?query=${t}`,
+  "google play": (t) => `https://play.google.com/store/search?q=${t}`,
+  "youtube premium": (t) => `https://www.youtube.com/results?search_query=${t}`,
+  now: (t) => `https://www.nowtv.com/search?q=${t}`,
+  "now tv": (t) => `https://www.nowtv.com/search?q=${t}`,
+  spotify: (t) => `https://open.spotify.com/search/${t}`,
+  audible: (t) => `https://www.audible.co.uk/search?keywords=${t}`,
+  kobo: (t) => `https://www.kobo.com/search?query=${t}`,
+};
+function searchTitle(r) {
+  return String(r.matched || r.title || "").replace(/\s*\(\d{4}\)\s*$/, "");
+}
+function platformSearchUrl(name, r) {
+  const fn = PLATFORM_SEARCH[String(name || "").toLowerCase()];
+  return fn ? fn(encodeURIComponent(searchTitle(r))) : "";
+}
+function justwatchUrl(r) {
+  const region = String(config.region || "GB").toUpperCase();
+  const path = region === "GB" || region === "UK" ? "uk" : region.toLowerCase();
+  return `https://www.justwatch.com/${path}/search?q=${encodeURIComponent(searchTitle(r))}`;
+}
 function offersForRow(r) {
   const hits =
     r.music_providers ||
@@ -1371,28 +1413,51 @@ function offersForRow(r) {
     r.comic_providers ||
     r.providers_list ||
     [];
-  if (hits.length)
-    return hits.map((h) => ({
+  let offers;
+  if (hits.length) {
+    offers = hits.map((h) => ({
       provider: h.name,
       type: h.status === "found" ? "flatrate" : h.status || "flatrate",
-      url: h.url || "",
+      // Open goes to the platform itself; JustWatch links are the fallback.
+      url:
+        (libraryKind === "video" ? platformSearchUrl(h.name, r) : "") ||
+        h.url ||
+        "",
       priceFormatted: null,
       isUserSubscribed: (config.my_subscriptions || []).includes(h.name),
     }));
-  const offers = [];
-  for (const n of r.streaming_names || [])
+  } else {
+    offers = [];
+    for (const n of r.streaming_names || [])
+      offers.push({
+        provider: n,
+        type: "flatrate",
+        url:
+          platformSearchUrl(n, r) ||
+          (r.service_links || {})[n] ||
+          r.url ||
+          "",
+        priceFormatted: null,
+        isUserSubscribed: (config.my_subscriptions || []).includes(n),
+      });
+    for (const n of r.rent_buy_names || [])
+      offers.push({
+        provider: n,
+        type: "rent",
+        url:
+          platformSearchUrl(n, r) ||
+          (r.service_links || {})[n] ||
+          r.url ||
+          "",
+        priceFormatted: null,
+        isUserSubscribed: false,
+      });
+  }
+  if (libraryKind === "video")
     offers.push({
-      provider: n,
-      type: "flatrate",
-      url: (r.service_links || {})[n] || r.url || "",
-      priceFormatted: null,
-      isUserSubscribed: (config.my_subscriptions || []).includes(n),
-    });
-  for (const n of r.rent_buy_names || [])
-    offers.push({
-      provider: n,
-      type: "rent",
-      url: (r.service_links || {})[n] || r.url || "",
+      provider: "JustWatch",
+      type: "check",
+      url: justwatchUrl(r),
       priceFormatted: null,
       isUserSubscribed: false,
     });
@@ -1472,6 +1537,7 @@ function offersTableHtml(r) {
     buy: "Buy",
     search_link: "Search",
     link: "Product page",
+    check: "Check",
   };
   if (!offers.length)
     return '<p class="muted">No streaming offers found for this item.</p>';
@@ -1479,7 +1545,7 @@ function offersTableHtml(r) {
   ${offers
     .map(
       (o) =>
-        `<tr><td>${esc(o.provider)}</td><td>${esc(typeLabel[o.type] || o.type)}</td><td class="mono">${esc(o.priceFormatted || "Included")}</td><td>${o.isUserSubscribed ? "★" : ""}</td><td>${o.url ? `<button class="btn sm ghost" onclick="openTarget('${q(o.url)}','url')">Open</button>` : ""}</td></tr>`,
+        `<tr><td>${esc(o.provider)}</td><td>${esc(typeLabel[o.type] || o.type)}</td><td class="mono">${esc(o.priceFormatted || "Included")}</td><td>${o.isUserSubscribed ? "★" : ""}</td><td>${o.url ? `<button class="btn sm ghost" title="Open on ${esc(o.provider)}" onclick="openTarget('${q(o.url)}','url')">Open</button>` : ""}</td></tr>`,
     )
     .join("")}
   </tbody></table>`;
@@ -1724,6 +1790,7 @@ function renderCandidateList(r) {
     buy: "Buy",
     search_link: "Search",
     link: "Product page",
+    check: "Check",
   };
   el.innerHTML = inspectorCandidates
     .map((c, i) => {
@@ -2041,6 +2108,256 @@ async function showHealth() {
     "Library health",
     `<div class="grid2">${stats.map((s) => `<div class="stat"><div class="big">${esc(s[1])}</div><div class="label">${esc(s[0])}</div></div>`).join("")}</div>${mix(d.res_label, d.res)}${mix(d.codec_label, d.codec)}${mix(d.cert_label, d.cert)}${mix("CONFIDENCE MIX", d.confidence)}<div style="margin-top:14px"><button class="btn sm" onclick="location.href='/api/db/export'">Download database backup</button></div>`,
   );
+}
+const ANALYSIS_DIMS = [
+  ["container", "Container"],
+  ["video_codec", "Video codec"],
+  ["codec", "Codec"],
+  ["audio_codec", "Audio codec"],
+  ["resolution", "Resolution"],
+  ["file_size_group", "File sizes"],
+  ["duration_group", "Duration"],
+  ["bitrate_group", "Bitrate"],
+  ["quality_grade", "Quality grade"],
+  ["quality_score", "Quality score"],
+  ["audio_language", "Audio languages"],
+  ["subtitle_language", "Subtitle languages"],
+  ["type", "Type"],
+];
+const PLOT_METRICS = [
+  ["duration_sec", "Duration"],
+  ["file_size", "File size"],
+  ["bitrate_bps", "Bitrate"],
+  ["quality_score", "Quality score"],
+  ["year", "Year"],
+];
+let analyserPoints = [],
+  analyserGeom = null;
+function fmtMetric(v, m) {
+  if (m === "duration_sec") return fmtDuration(v);
+  if (m === "file_size") return fmtBytes(v);
+  if (m === "bitrate_bps")
+    return v >= 1e6 ? (v / 1e6).toFixed(1) + " Mbps" : Math.round(v / 1000) + " kbps";
+  return String(Math.round(v));
+}
+async function showAnalyser() {
+  showModal("Media Analyser", '<p class="muted">Loading analysis…</p>');
+  let d;
+  try {
+    d = await api("/api/analysis?library=" + libraryKind);
+  } catch (e) {
+    showModal("Media Analyser", `<p class="muted">Could not load: ${esc(e.message)}</p>`);
+    return;
+  }
+  const facets = ANALYSIS_DIMS.filter(([dim]) => (d.facets[dim] || []).length)
+    .map(([dim, label]) => {
+      const chips = d.facets[dim]
+        .slice(0, 40)
+        .map(
+          (f) =>
+            `<button type="button" class="chip facet-chip" data-dim="${esc(dim)}" data-value="${esc(f.value)}">${esc(f.value)} · ${f.count}</button>`,
+        )
+        .join("");
+      return `<div class="facet-dim"><h4>${esc(label)}</h4><div class="facet-values">${chips}</div></div>`;
+    })
+    .join("");
+  const metricOpts = (sel) =>
+    PLOT_METRICS.map(
+      ([v, l]) => `<option value="${v}" ${v === sel ? "selected" : ""}>${l}</option>`,
+    ).join("");
+  showModal(
+    "Media Analyser",
+    `<p class="muted">${d.total} files in this library. Click any value to list
+     its files. Audio/subtitle languages and true bitrates come from ffprobe —
+     use Probe to fill them in (cached on each file afterwards).</p>
+   <div class="analyser-grid">
+     <div>${facets || '<p class="muted">No files analyzed yet — run a scan first.</p>'}</div>
+     <div>
+       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+         <label>X <select id="plotX">${metricOpts("duration_sec")}</select></label>
+         <label>Y <select id="plotY">${metricOpts("file_size")}</select></label>
+         <span class="muted" id="plotInfo"></span>
+       </div>
+       <canvas id="analyserPlot" width="900" height="360"></canvas>
+       <div id="analyserFiles" class="analyser-files"><p class="muted">Select a facet value to list its files.</p></div>
+     </div>
+   </div>
+   <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
+     <button class="btn sm" id="probeBtn">Probe library with ffprobe…</button>
+     <button class="btn sm ghost" onclick="closeModal()">Close</button>
+   </div>`,
+  );
+  document.querySelectorAll(".facet-chip").forEach((chip) => {
+    chip.onclick = () => loadAnalyserFiles(chip.dataset.dim, chip.dataset.value, chip);
+  });
+  $("plotX").onchange = drawAnalyserPlot;
+  $("plotY").onchange = drawAnalyserPlot;
+  $("analyserPlot").onclick = (e) => {
+    if (!analyserGeom) return;
+    const rect = e.target.getBoundingClientRect();
+    const mx = e.clientX - rect.left,
+      my = e.clientY - rect.top;
+    let best = null,
+      bestD = 12;
+    for (const p of analyserPoints) {
+      const [px, py] = analyserGeom.toXY(p);
+      const dist = Math.hypot(px - mx, py - my);
+      if (dist < bestD) {
+        bestD = dist;
+        best = p;
+      }
+    }
+    if (best) {
+      closeModal();
+      drillToQueue("all", best.filepath);
+    }
+  };
+  $("probeBtn").onclick = (e) => probeLibrary(e.currentTarget);
+  drawAnalyserPlot();
+}
+async function loadAnalyserFiles(dim, value, chip) {
+  document
+    .querySelectorAll(".facet-chip")
+    .forEach((c) => c.classList.toggle("active", c === chip));
+  const box = $("analyserFiles");
+  box.innerHTML = '<p class="muted">Loading…</p>';
+  const d = await api(
+    "/api/analysis/files?library=" +
+      libraryKind +
+      "&dim=" +
+      encodeURIComponent(dim) +
+      "&value=" +
+      encodeURIComponent(value),
+  );
+  const label =
+    (ANALYSIS_DIMS.find(([k]) => k === dim) || [])[1] || dim;
+  box.innerHTML =
+    `<p><b>${esc(label)}: ${esc(value)}</b> — ${d.total} file(s)</p>` +
+    (d.files.length
+      ? `<table><thead><tr><th>Title</th><th>Size</th><th>Codec</th><th>Resolution</th><th>Duration</th><th>Bitrate</th><th>Quality</th><th></th></tr></thead><tbody>` +
+        d.files
+          .map(
+            (f) =>
+              `<tr><td>${esc(f.title || "")}<div class="mono" style="font-size:10px;color:var(--muted);overflow-wrap:anywhere">${esc(f.filepath)}</div></td><td class="mono">${fmtBytes(f.file_size)}</td><td>${esc(f.codec || f.container || "—")}</td><td>${esc(f.resolution || "—")}</td><td class="mono">${fmtDuration(f.duration_sec)}</td><td class="mono">${f.bitrate_bps ? fmtMetric(f.bitrate_bps, "bitrate_bps") : "—"}</td><td class="mono">${f.quality_score}</td><td><button class="btn sm ghost" data-openfile="${esc(f.filepath)}">Review</button></td></tr>`,
+          )
+          .join("") +
+        `</tbody></table>${d.total > d.files.length ? `<p class="muted">Showing first ${d.files.length} of ${d.total}.</p>` : ""}`
+      : '<p class="muted">No files.</p>');
+  box.querySelectorAll("[data-openfile]").forEach((b) => {
+    b.onclick = () => {
+      closeModal();
+      drillToQueue("all", b.dataset.openfile);
+    };
+  });
+}
+async function drawAnalyserPlot() {
+  const canvas = $("analyserPlot");
+  if (!canvas) return;
+  const x = $("plotX").value,
+    y = $("plotY").value;
+  let d;
+  try {
+    d = await api(
+      "/api/analysis/plot?library=" + libraryKind + "&x=" + x + "&y=" + y,
+    );
+  } catch (e) {
+    $("plotInfo").textContent = "";
+    return;
+  }
+  analyserPoints = d.points;
+  const W = canvas.clientWidth || 900,
+    H = 320;
+  canvas.width = W * 2;
+  canvas.height = H * 2;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(2, 2);
+  const padL = 64,
+    padR = 14,
+    padT = 14,
+    padB = 34;
+  const iw = W - padL - padR,
+    ih = H - padT - padB;
+  const log = (m) => m === "file_size" || m === "bitrate_bps";
+  const tx = (v) => (log(x) ? Math.log10(Math.max(v, 1)) : v);
+  const ty = (v) => (log(y) ? Math.log10(Math.max(v, 1)) : v);
+  let xMin = Infinity,
+    xMax = -Infinity,
+    yMin = Infinity,
+    yMax = -Infinity;
+  for (const p of analyserPoints) {
+    xMin = Math.min(xMin, tx(p.x));
+    xMax = Math.max(xMax, tx(p.x));
+    yMin = Math.min(yMin, ty(p.y));
+    yMax = Math.max(yMax, ty(p.y));
+  }
+  if (!analyserPoints.length || xMin === Infinity) {
+    ctx.fillStyle = getComputedStyle(canvas).color;
+    ctx.font = "12px sans-serif";
+    ctx.fillText("No plottable data for this pair — try Duration vs File size.", padL, padT + 20);
+    analyserGeom = null;
+    $("plotInfo").textContent = "0 points";
+    return;
+  }
+  if (xMax === xMin) xMax = xMin + 1;
+  if (yMax === yMin) yMax = yMin + 1;
+  const toXY = (p) => [
+    padL + ((tx(p.x) - xMin) / (xMax - xMin)) * iw,
+    padT + ih - ((ty(p.y) - yMin) / (yMax - yMin)) * ih,
+  ];
+  analyserGeom = { toXY };
+  const cs = getComputedStyle(document.documentElement);
+  const grid = cs.getPropertyValue("--border").trim() || "#888";
+  const fg = cs.getPropertyValue("--muted").trim() || "#888";
+  const accent = cs.getPropertyValue("--primary").trim() || "#6366f1";
+  ctx.strokeStyle = grid;
+  ctx.fillStyle = fg;
+  ctx.font = "11px sans-serif";
+  ctx.strokeRect(padL, padT, iw, ih);
+  const unlog = (m, v) => (log(m) ? Math.pow(10, v) : v);
+  ctx.fillText(fmtMetric(unlog(x, xMin), x), padL, H - 12);
+  const xMaxText = fmtMetric(unlog(x, xMax), x);
+  ctx.fillText(xMaxText, padL + iw - ctx.measureText(xMaxText).width, H - 12);
+  ctx.fillText(fmtMetric(unlog(y, yMin), y), 4, padT + ih);
+  const yMaxText = fmtMetric(unlog(y, yMax), y);
+  ctx.fillText(yMaxText, 4, padT + 10);
+  ctx.globalAlpha = 0.75;
+  ctx.fillStyle = accent;
+  for (const p of analyserPoints) {
+    const [px, py] = toXY(p);
+    ctx.beginPath();
+    ctx.arc(px, py, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  $("plotInfo").textContent =
+    `${d.total} points · ${PLOT_METRICS.find(([v]) => v === x)[1]} vs ` +
+    `${PLOT_METRICS.find(([v]) => v === y)[1]}${log(x) || log(y) ? " (log scale)" : ""} · click a point to open it`;
+}
+async function probeLibrary(btn) {
+  if (!btn.dataset.armed) {
+    btn.dataset.armed = "1";
+    btn.textContent = "Click again to probe all files (can take a while)…";
+    setTimeout(() => {
+      btn.dataset.armed = "";
+      btn.textContent = "Probe library with ffprobe…";
+    }, 6000);
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = "Probing…";
+  try {
+    const r = await api("/api/analysis/probe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ library: libraryKind }),
+    });
+    toast(`Probed ${r.probed} file(s), ${r.failed} failed`);
+    showAnalyser();
+  } catch (e) {
+    toast("Probe failed: " + e.message);
+    btn.disabled = false;
+    btn.textContent = "Probe library with ffprobe…";
+  }
 }
 async function showServer() {
   const s = config.server || {};
@@ -2489,7 +2806,7 @@ function openWizard() {
 $("scanBtn").onclick = doScan;
 $("pauseBtn").onclick = togglePause;
 $("themeBtn").onclick = async () => {
-  const order = ["Dark", "Light", "System"];
+  const order = ["Dark", "Light", "Glass", "Industrial", "Blueprint", "System"];
   themeMode = order[(order.indexOf(themeMode) + 1) % order.length];
   applyTheme();
   await saveConfig();
@@ -2522,11 +2839,40 @@ $("region").addEventListener("change", () => {
   $("regionTop").value = $("region").value;
 });
 $("wizardBtn").onclick = openWizard;
+$("exportKeysBtn").onclick = () => {
+  location.href = "/api/credentials/export";
+};
+$("importKeysBtn").onclick = () => $("importKeysFile").click();
+$("importKeysFile").onchange = async (e) => {
+  const file = e.target.files && e.target.files[0];
+  const msg = $("keysMsg");
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    const r = await api("/api/credentials/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+    const skipped = (r.skipped_env || []).length
+      ? ` (skipped env-managed: ${r.skipped_env.join(", ")})`
+      : "";
+    const text = `Imported ${r.imported.length} key(s)${skipped}.`;
+    if (msg) msg.textContent = text;
+    toast(text);
+    await loadConfig();
+  } catch (err) {
+    if (msg) msg.textContent = "Import failed: " + err.message;
+    toast("Import failed: " + err.message);
+  }
+  e.target.value = "";
+};
 $("browseBtn").onclick = () => browse();
 $("serverBtn").onclick = showServer;
 $("optimizeBtn").onclick = showOptimizer;
 $("showsBtn").onclick = showShows;
 $("healthBtn").onclick = showHealth;
+$("analyserBtn").onclick = showAnalyser;
 $("errorsBtn").onclick = async () => {
   const d = await api("/api/errors");
   showModal(

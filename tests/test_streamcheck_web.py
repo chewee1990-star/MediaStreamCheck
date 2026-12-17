@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 BASE = tempfile.mkdtemp(prefix="scweb_test_")
 os.environ["APPDATA"] = BASE
@@ -972,6 +973,121 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(r.status_code, 404)
         finally:
             web.MUSIC_ROWS = old_rows
+
+    def test_53_credentials_export_import(self):
+        stored = web.load_config()
+        stored["api_key"] = "tmdb-test-key"
+        stored["spotify_client_id"] = "spot-id"
+        web.save_config(stored)
+        try:
+            r = self.client.get("/api/credentials/export")
+            self.assertEqual(r.status_code, 200)
+            self.assertIn("attachment", r.headers.get("Content-Disposition", ""))
+            data = r.get_json()
+            self.assertEqual(data["keys"]["api_key"], "tmdb-test-key")
+            self.assertEqual(data["keys"]["spotify_client_id"], "spot-id")
+            r = self.client.post("/api/credentials/import", json={
+                "keys": {"api_key": "new-tmdb-key", "spotify_client_id": "",
+                         "bogus_key": "ignored"}})
+            data = r.get_json()
+            self.assertTrue(data["ok"])
+            self.assertIn("api_key", data["imported"])
+            self.assertNotIn("spotify_client_id", data["imported"])
+            data = self.client.get("/api/credentials/export").get_json()
+            self.assertEqual(data["keys"]["api_key"], "new-tmdb-key")
+            self.assertEqual(data["keys"]["spotify_client_id"], "spot-id")
+            # Env-managed keys win and are reported as skipped.
+            with unittest.mock.patch.dict(
+                    os.environ, {"STREAMCHECK_TMDB_API_KEY": "env-key"}):
+                r = self.client.post("/api/credentials/import", json={
+                    "keys": {"api_key": "another-key"}})
+                self.assertIn("api_key", r.get_json()["skipped_env"])
+        finally:
+            web.save_config(stored)
+
+    def test_54_analysis_facets_files_plot(self):
+        old_rows = web.MUSIC_ROWS
+        base = {"type": "Music", "artist": "Artist", "album": "Album",
+                "year": 2020, "needs_review": False, "on_streaming": True}
+        web.MUSIC_ROWS = [
+            dict(base, filepath=r"C:\m\a.mp3", title="A", matched="A",
+                 codec="MP3", bitrate=192000, duration_sec=180,
+                 file_size=4 * 1024 * 1024),
+            dict(base, filepath=r"C:\m\b.mp3", title="B", matched="B",
+                 codec="MP3", bitrate=320000, duration_sec=240,
+                 file_size=9 * 1024 * 1024),
+            dict(base, filepath=r"C:\m\c.flac", title="C", matched="C",
+                 codec="FLAC", bitrate=900000, duration_sec=200,
+                 file_size=25 * 1024 * 1024),
+        ]
+        try:
+            data = self.client.get("/api/analysis?library=music").get_json()
+            self.assertEqual(data["total"], 3)
+            codec = {f["value"]: f["count"] for f in data["facets"]["codec"]}
+            self.assertEqual(codec["MP3"], 2)
+            self.assertEqual(codec["FLAC"], 1)
+            container = {f["value"]: f["count"]
+                         for f in data["facets"]["container"]}
+            self.assertEqual(container["MP3"], 2)
+            self.assertEqual(container["FLAC"], 1)
+            grade = web._quality_grade(
+                web.media_quality_score(web.MUSIC_ROWS[2], "music"))
+            r = self.client.get(
+                "/api/analysis/files?library=music&dim=codec&value=MP3")
+            data = r.get_json()
+            self.assertEqual(data["total"], 2)
+            self.assertTrue(all(f["filepath"].endswith(".mp3")
+                                for f in data["files"]))
+            r = self.client.get(
+                "/api/analysis/files?library=music&dim=quality_grade&value=" + grade)
+            self.assertGreaterEqual(r.get_json()["total"], 1)
+            r = self.client.get(
+                "/api/analysis/plot?library=music&x=duration_sec&y=file_size")
+            data = r.get_json()
+            self.assertEqual(data["total"], 3)
+            self.assertEqual(len(data["points"]), 3)
+        finally:
+            web.MUSIC_ROWS = old_rows
+
+    def test_55_analysis_probe_without_ffprobe_file(self):
+        target = os.path.join(BASE, "not-media.mp3")
+        with open(target, "wb") as fh:
+            fh.write(b"not real audio")
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{"filepath": target, "title": "Fake",
+                           "matched": "Fake", "type": "Music",
+                           "file_size": 14, "codec": "MP3"}]
+        try:
+            r = self.client.post("/api/analysis/probe", json={
+                "library": "music", "paths": [target]})
+            if web.shutil_which("ffprobe"):
+                self.assertTrue(r.get_json()["ok"])
+                self.assertEqual(r.get_json()["probed"], 0)
+                self.assertEqual(r.get_json()["failed"], 1)
+            else:
+                self.assertEqual(r.status_code, 400)
+        finally:
+            web.MUSIC_ROWS = old_rows
+
+    def test_56_new_themes_validate(self):
+        for theme in ("Glass", "Industrial", "Blueprint"):
+            r = self.client.post("/api/config", json={"theme": theme})
+            self.assertTrue(r.get_json()["ok"])
+            data = self.client.get("/api/config").get_json()
+            self.assertEqual(data["theme"], theme)
+        self.client.post("/api/config", json={"theme": "Dark"})
+
+    def test_57_frontend_v3_hooks(self):
+        js = open(os.path.join(ROOT, "source", "static", "app.js"),
+                  encoding="utf-8").read()
+        css = open(os.path.join(ROOT, "source", "static", "app.css"),
+                   encoding="utf-8").read()
+        self.assertIn("justwatch.com", js)
+        self.assertIn("PLATFORM_SEARCH", js)
+        self.assertIn("showAnalyser", js)
+        self.assertIn("/api/credentials/export", js)
+        for theme in ("glass", "industrial", "blueprint"):
+            self.assertIn(f'data-theme="{theme}"', css)
 
 
 if __name__ == "__main__":

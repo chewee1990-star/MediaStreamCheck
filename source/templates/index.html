@@ -345,6 +345,31 @@
                 />
               </div>
             </div>
+            <div class="card" id="credentialsCard">
+              <h2>API keys</h2>
+              <p class="muted" style="font-size: 11px">
+                Export every saved key (TMDb, Spotify, YouTube, ComicVine,
+                Trakt, OMDb, OpenSubtitles, TheTVDB, Plex/Jellyfin tokens) to
+                a JSON file, then import it after an upgrade or on another
+                machine. The file contains your secrets — store it somewhere
+                private. Snapshot folders exclude settings by design.
+              </p>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap">
+                <button class="btn sm" id="exportKeysBtn" type="button">
+                  Export keys…
+                </button>
+                <button class="btn sm" id="importKeysBtn" type="button">
+                  Import keys…
+                </button>
+                <input
+                  id="importKeysFile"
+                  type="file"
+                  accept="application/json,.json"
+                  style="display: none"
+                />
+              </div>
+              <p class="muted" id="keysMsg" style="font-size: 11px"></p>
+            </div>
             <div class="card">
               <h2>Scanning</h2>
               <div class="row">
@@ -486,6 +511,10 @@
                 <span class="rail-icon" aria-hidden="true">✚</span
                 ><span class="rail-label">Health</span>
               </button>
+              <button class="rail-item" id="analyserBtn" type="button">
+                <span class="rail-icon" aria-hidden="true">📊</span
+                ><span class="rail-label">Media Analyser</span>
+              </button>
               <button class="rail-item" id="showsBtn" type="button">
                 <span class="rail-icon" aria-hidden="true">▶</span
                 ><span class="rail-label">Shows</span>
@@ -515,7 +544,7 @@
                 ><span class="rail-label">Shortcuts</span>
               </button>
               <span class="muted rail-label" id="appVersion"
-                >StreamCheck v2.1.1</span
+                >StreamCheck v3.0.0</span
               >
             </div>
           </nav>

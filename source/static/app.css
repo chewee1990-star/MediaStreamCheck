@@ -77,6 +77,111 @@ html[data-theme="light"] {
   --error: #d14b59;
   --error-bg: rgba(209, 75, 89, 0.12);
 }
+html[data-theme="glass"] {
+  color-scheme: dark;
+  --bg: #0e1626;
+  --surface: rgba(255, 255, 255, 0.08);
+  --surface2: rgba(255, 255, 255, 0.14);
+  --field: rgba(8, 13, 24, 0.5);
+  --text: #f5f8ff;
+  --muted: #b9c6da;
+  --border: rgba(255, 255, 255, 0.2);
+  --primary: #a5b4fc;
+  --primary-strong: #6366f1;
+  --safe: #34d399;
+  --safe-bg: rgba(52, 211, 153, 0.18);
+  --warn: #fbbf24;
+  --warn-bg: rgba(251, 191, 36, 0.18);
+  --rent: #fb923c;
+  --rent-bg: rgba(251, 146, 60, 0.18);
+  --keep: #94a3b8;
+  --error: #f87171;
+  --error-bg: rgba(248, 113, 113, 0.18);
+  --shadow: 0 8px 32px rgba(2, 6, 17, 0.45);
+}
+html[data-theme="glass"] body {
+  background:
+    radial-gradient(900px 500px at 15% 0%, rgba(99, 102, 241, 0.35), transparent 60%),
+    radial-gradient(800px 480px at 90% 100%, rgba(45, 212, 191, 0.22), transparent 60%),
+    linear-gradient(160deg, #16233d, #0a1120 70%);
+  background-attachment: fixed;
+}
+html[data-theme="glass"] .card,
+html[data-theme="glass"] .insp-card,
+html[data-theme="glass"] .stat,
+html[data-theme="glass"] .shelf-card,
+html[data-theme="glass"] #leftRail,
+html[data-theme="glass"] #inspectorPane,
+html[data-theme="glass"] .appbar {
+  backdrop-filter: blur(14px) saturate(1.5);
+  -webkit-backdrop-filter: blur(14px) saturate(1.5);
+}
+html[data-theme="industrial"] {
+  color-scheme: dark;
+  --bg: #161719;
+  --surface: #1e2023;
+  --surface2: #27292e;
+  --field: #131416;
+  --text: #ece7db;
+  --muted: #a8a294;
+  --border: #3d4046;
+  --primary: #e8a33d;
+  --primary-strong: #b97a1e;
+  --radius: 4px;
+  --safe: #8fbf6f;
+  --safe-bg: rgba(143, 191, 111, 0.16);
+  --warn: #e8a33d;
+  --warn-bg: rgba(232, 163, 61, 0.16);
+  --rent: #d97b4f;
+  --rent-bg: rgba(217, 123, 79, 0.16);
+  --keep: #9aa0a8;
+  --error: #e05a4e;
+  --error-bg: rgba(224, 90, 78, 0.16);
+}
+html[data-theme="industrial"] .card h2,
+html[data-theme="industrial"] .queue-head h2,
+html[data-theme="industrial"] .insp-card h3 {
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+html[data-theme="industrial"] .btn,
+html[data-theme="industrial"] .chip,
+html[data-theme="industrial"] input,
+html[data-theme="industrial"] select {
+  border-radius: 3px;
+}
+html[data-theme="blueprint"] {
+  color-scheme: dark;
+  --bg: #0a2a5e;
+  --surface: #0f3a75;
+  --surface2: #164a8f;
+  --field: #08244e;
+  --text: #eaf4ff;
+  --muted: #9fc6ee;
+  --border: rgba(180, 220, 255, 0.38);
+  --primary: #7dd3fc;
+  --primary-strong: #0284c7;
+  --safe: #4ade80;
+  --safe-bg: rgba(74, 222, 128, 0.16);
+  --warn: #facc15;
+  --warn-bg: rgba(250, 204, 21, 0.16);
+  --rent: #fdba74;
+  --rent-bg: rgba(253, 186, 116, 0.16);
+  --keep: #93c5fd;
+  --error: #fca5a5;
+  --error-bg: rgba(252, 165, 165, 0.16);
+}
+html[data-theme="blueprint"] body {
+  background-color: #0a2a5e;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+html[data-theme="blueprint"] .card,
+html[data-theme="blueprint"] .insp-card {
+  border-style: dashed;
+}
 * {
   box-sizing: border-box;
   scrollbar-width: thin;
@@ -1175,6 +1280,68 @@ video.player {
 .helpq:hover::after,
 .helpq:focus-visible::after {
   display: block;
+}
+/* Media analyser (v3) */
+.analyser-grid {
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 900px) {
+  .analyser-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.facet-dim {
+  margin-bottom: 14px;
+}
+.facet-dim h4 {
+  margin: 0 0 6px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.facet-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 150px;
+  overflow: auto;
+}
+.facet-chip {
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.facet-chip.active {
+  background: var(--primary-strong);
+  color: #fff;
+  border-color: var(--primary-strong);
+}
+#analyserPlot {
+  width: 100%;
+  height: 320px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface2);
+}
+.analyser-files {
+  max-height: 300px;
+  overflow: auto;
+  margin-top: 10px;
+}
+.analyser-files table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.analyser-files th,
+.analyser-files td {
+  text-align: left;
+  padding: 5px 7px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
 }
 .verdict {
   border: 1px solid var(--border);

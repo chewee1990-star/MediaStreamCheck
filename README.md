@@ -133,9 +133,20 @@ frontend renders every library from one config-driven view definition.
 
 Run `py -3.11 RUN.py tests` after any change to confirm the API still works.
 
+v3 additions: Media Analyser (rail → Media Analyser) with facet counts for
+container, codecs, resolution, file-size groups, duration, bitrate, quality
+grade/score, audio/subtitle languages — click any value to list its files,
+and plot any two metrics (duration, size, bitrate, quality, year) with
+click-to-open points; ffprobe probing fills in stream languages/bitrates and
+caches them per file. Themes: Dark, Light, Glass, Industrial, Blueprint,
+System (top-bar ☾ button cycles). API keys can be exported/imported as JSON
+(Settings → API keys) to carry them between versions/machines. Availability
+"Open" links go to the chosen platform's own search, with a JustWatch row
+for cross-checking.
+
 ## Versioning
 
-Current version: **2.1.1**. Whenever changes are made, increment the version
+Current version: **3.0.0**. Whenever changes are made, increment the version
 minor (features) or patch (fixes), updating both `pyproject.toml` and the
 sidebar version label in `source\templates\index.html`. When the version
 increments, also create a snapshot subfolder in the project root named

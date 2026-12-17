@@ -94,6 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
+APP_VERSION = "3.0.0"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -277,7 +278,7 @@ class Settings:
         self.optimizer_max_services = clamp(self.optimizer_max_services, 6, 1, 12)
         self.review_threshold = clamp(self.review_threshold, 70, 0, 100)
         self.requests_per_minute = max(1, clamp(self.requests_per_minute, 60, 1, 3600))
-        if self.theme not in ("Dark", "Light", "System"):
+        if self.theme not in ("Dark", "Light", "Glass", "Industrial", "Blueprint", "System"):
             self.theme = "Dark"
         if self.library_kind not in LIBRARY_KINDS:
             self.library_kind = "video"
@@ -463,6 +464,7 @@ def _status_extras():
     if _EXTRAS_CACHE["data"] and now - _EXTRAS_CACHE["at"] < 2:
         return _EXTRAS_CACHE["data"]
     data = {
+        "version": APP_VERSION,
         "review_counts": {
             kind: sum(1 for r in rows_for_kind(kind) if r.get("needs_review"))
             for kind in LIBRARY_KINDS
@@ -3592,6 +3594,72 @@ def test_comicvine_credentials():
     return jsonify({"ok": False, "message": "ComicVine did not accept the key."})
 
 
+CREDENTIAL_KEYS = [
+    "api_key", "spotify_client_id", "spotify_client_secret",
+    "youtube_api_key", "trakt_client_id", "comicvine_key", "omdb_key",
+    "opensubtitles_key", "thetvdb_key",
+]
+SERVER_TOKEN_KEYS = ("plex_token", "jellyfin_token")
+
+
+@app.route("/api/credentials/export")
+def export_credentials():
+    """Download all API keys as JSON so they can be carried between
+    installs/versions (snapshots exclude the data folder on purpose)."""
+    cfg = apply_env_secrets(load_config())
+    keys = {k: cfg.get(k) for k in CREDENTIAL_KEYS if cfg.get(k)}
+    server = cfg.get("server") or {}
+    tokens = {k: server.get(k) for k in SERVER_TOKEN_KEYS if server.get(k)}
+    payload = {
+        "app": "StreamCheck", "version": APP_VERSION,
+        "exported_at": datetime.now().isoformat(timespec="seconds"),
+        "keys": keys, "server_tokens": tokens,
+    }
+    return Response(
+        json.dumps(payload, indent=2), mimetype="application/json",
+        headers={
+            "Content-Disposition": "attachment; filename=streamcheck-credentials.json",
+            "Cache-Control": "no-store",
+        })
+
+
+@app.route("/api/credentials/import", methods=["POST"])
+def import_credentials():
+    data = request.get_json(silent=True) or {}
+    incoming = data.get("keys")
+    if not isinstance(incoming, dict):
+        return jsonify({"ok": False,
+                        "message": "Expected a JSON object with a 'keys' object."}), 400
+    flags = env_secret_flags()
+    stored = load_config()
+    merged = dict(stored)
+    applied, skipped_env = [], []
+    for key in CREDENTIAL_KEYS:
+        if key not in incoming:
+            continue
+        value = str(incoming.get(key) or "").strip()
+        if not value:
+            continue
+        if flags.get(key):
+            skipped_env.append(key)
+            continue
+        merged[key] = value
+        applied.append(key)
+    server = dict(stored.get("server") or {})
+    tokens = data.get("server_tokens") or {}
+    if isinstance(tokens, dict):
+        for token_key in SERVER_TOKEN_KEYS:
+            value = str(tokens.get(token_key) or "").strip()
+            if value:
+                server[token_key] = value
+                applied.append(token_key)
+    merged["server"] = server
+    settings = Settings.from_dict(merged)
+    save_config(settings.to_dict())
+    TMDB_LIMITER.configure(settings.requests_per_minute)
+    return jsonify({"ok": True, "imported": applied, "skipped_env": skipped_env})
+
+
 @app.route("/api/install/ytmusicapi", methods=["POST"])
 def install_ytmusicapi():
     try:
@@ -4346,6 +4414,259 @@ def quarantine_undo():
     return jsonify({"ok": True, "restored": restored})
 
 
+# ---------------------------------------------------------------------------
+# Media analyser (v3): facets, quality score, ffprobe probing, plot data
+# ---------------------------------------------------------------------------
+def _row_duration_sec(row):
+    for key in ("probed_duration_sec", "duration_sec", "runtime"):
+        try:
+            value = float(row.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return 0.0
+
+
+def _row_bitrate_bps(row):
+    for key in ("video_bitrate", "bitrate"):
+        try:
+            value = int(row.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value if value > 10000 else value * 1000
+    size = int(row.get("file_size") or 0)
+    duration = _row_duration_sec(row)
+    if size > 0 and duration > 0:
+        return int(size * 8 / duration)
+    return 0
+
+
+def media_quality_score(row, kind):
+    """Transparent 0-100 quality score from resolution/codec/bitrate/audio."""
+    codec = str(row.get("codec") or "").lower()
+    if kind == "comic":
+        pages = int(row.get("page_count") or 0)
+        score = 35
+        score += 30 if pages >= 100 else 22 if pages >= 50 else 15 if pages >= 20 else 8 if pages > 0 else 0
+        score += 20 if codec else 10
+        if row.get("year"):
+            score += 5
+        return min(100, score)
+    bitrate = _row_bitrate_bps(row)
+    if kind == "video":
+        res = str(row.get("resolution") or row.get("probed_resolution") or "").lower()
+        if "2160" in res or "4k" in res:
+            res_pts = 35
+        elif "1440" in res:
+            res_pts = 31
+        elif "1080" in res:
+            res_pts = 30
+        elif "720" in res:
+            res_pts = 22
+        elif "576" in res or "480" in res:
+            res_pts = 13
+        elif res:
+            res_pts = 16
+        else:
+            res_pts = 12
+        if any(x in codec for x in ("hevc", "x265", "av1")):
+            codec_pts = 15
+        elif any(x in codec for x in ("h264", "x264", "vc-1", "vc1")):
+            codec_pts = 12
+        elif any(x in codec for x in ("mpeg4", "divx", "xvid", "wmv")):
+            codec_pts = 7
+        elif codec:
+            codec_pts = 10
+        else:
+            codec_pts = 10
+        if bitrate >= 20_000_000:
+            br_pts = 25
+        elif bitrate >= 10_000_000:
+            br_pts = 21
+        elif bitrate >= 5_000_000:
+            br_pts = 17
+        elif bitrate >= 2_000_000:
+            br_pts = 12
+        elif bitrate > 0:
+            br_pts = 7
+        else:
+            br_pts = 8
+        audio = " ".join(str(x).lower() for x in (row.get("audio_codecs") or []))
+        abitrate = int(row.get("audio_bitrate") or 0)
+        if any(x in audio for x in ("dts", "truehd", "flac")) or abitrate >= 768_000:
+            audio_pts = 25
+        elif any(x in audio for x in ("eac3", "ac3", "aac", "opus")) or abitrate >= 128_000:
+            audio_pts = 18
+        elif audio:
+            audio_pts = 12
+        else:
+            audio_pts = 15
+        return min(100, res_pts + codec_pts + br_pts + audio_pts)
+    # music / audiobook
+    if bitrate >= 900_000:
+        br_pts = 55
+    elif bitrate >= 320_000:
+        br_pts = 45
+    elif bitrate >= 256_000:
+        br_pts = 38
+    elif bitrate >= 192_000:
+        br_pts = 30
+    elif bitrate >= 128_000:
+        br_pts = 20
+    elif bitrate > 0:
+        br_pts = 10
+    else:
+        br_pts = 8
+    if any(x in codec for x in ("flac", "alac", "wav", "aiff", "dsd")):
+        codec_pts = 25
+    elif any(x in codec for x in ("opus", "ogg", "aac", "m4a")):
+        codec_pts = 15
+    elif codec:
+        codec_pts = 10
+    else:
+        codec_pts = 12
+    dur_pts = 15 if _row_duration_sec(row) > 0 else 5
+    chap_pts = 5 if int(row.get("chapters") or 0) > 0 else 0
+    return min(100, br_pts + codec_pts + dur_pts + chap_pts)
+
+
+def _size_bucket(size):
+    size = int(size or 0)
+    if size <= 0:
+        return "Unknown"
+    if size < 10 * 1024 ** 2:
+        return "Under 10 MB"
+    if size < 100 * 1024 ** 2:
+        return "10–100 MB"
+    if size < 1024 ** 3:
+        return "100 MB–1 GB"
+    if size < 4 * 1024 ** 3:
+        return "1–4 GB"
+    if size < 10 * 1024 ** 3:
+        return "4–10 GB"
+    return "10 GB+"
+
+
+def _duration_bucket(seconds):
+    seconds = float(seconds or 0)
+    if seconds <= 0:
+        return "Unknown"
+    if seconds < 60:
+        return "Under 1 min"
+    if seconds < 180:
+        return "1–3 min"
+    if seconds < 300:
+        return "3–5 min"
+    if seconds < 600:
+        return "5–10 min"
+    if seconds < 1800:
+        return "10–30 min"
+    if seconds < 3600:
+        return "30–60 min"
+    if seconds < 7200:
+        return "1–2 h"
+    return "2 h+"
+
+
+def _bitrate_bucket(bps):
+    bps = int(bps or 0)
+    if bps <= 0:
+        return "Unknown"
+    if bps < 128_000:
+        return "Under 128 kbps"
+    if bps < 256_000:
+        return "128–256 kbps"
+    if bps < 320_000:
+        return "256–320 kbps"
+    if bps < 1_000_000:
+        return "320 kbps–1 Mbps"
+    if bps < 2_500_000:
+        return "1–2.5 Mbps"
+    if bps < 5_000_000:
+        return "2.5–5 Mbps"
+    if bps < 10_000_000:
+        return "5–10 Mbps"
+    if bps < 20_000_000:
+        return "10–20 Mbps"
+    return "20 Mbps+"
+
+
+def _quality_grade(score):
+    if score >= 85:
+        return "A"
+    if score >= 70:
+        return "B"
+    if score >= 55:
+        return "C"
+    if score >= 40:
+        return "D"
+    return "F"
+
+
+def _clean_lang(value):
+    text = str(value or "").strip()
+    return text.upper() if len(text) <= 3 else text.title()
+
+
+def row_analysis_values(row, kind):
+    """Facet values (possibly several per dimension) for one row."""
+    ext = ""
+    path = str(row.get("filepath") or "")
+    if "." in path:
+        ext = path.rsplit(".", 1)[-1].upper()
+    codec = str(row.get("codec") or "").strip()
+    score = media_quality_score(row, kind)
+    audio_codecs = [str(x) for x in (row.get("audio_codecs") or []) if str(x).strip()]
+    if not audio_codecs and kind in ("music", "audiobook") and codec:
+        audio_codecs = [codec]
+    video_codec = ""
+    if kind == "video":
+        video_codec = str(row.get("video_codec") or codec).strip()
+    return {
+        "container": [row.get("container") or ext or "Unknown"],
+        "codec": [codec.upper() if codec else "Unknown"],
+        "video_codec": [video_codec.upper() if video_codec else "Unknown"] if kind == "video" else [],
+        "audio_codec": [c.upper() for c in dict.fromkeys(audio_codecs)] or ["Unknown"],
+        "resolution": [str(row.get("resolution") or row.get("probed_resolution") or "Unknown")],
+        "file_size_group": [_size_bucket(row.get("file_size"))],
+        "duration_group": [_duration_bucket(_row_duration_sec(row))],
+        "bitrate_group": [_bitrate_bucket(_row_bitrate_bps(row))],
+        "quality_grade": [_quality_grade(score)],
+        "quality_score": [f"{score // 10 * 10}–{score // 10 * 10 + 9}"],
+        "audio_language": [_clean_lang(x) for x in dict.fromkeys(row.get("audio_languages") or [])] or ["Unknown"],
+        "subtitle_language": [_clean_lang(x) for x in dict.fromkeys(row.get("subtitle_languages") or [])] or ["Unknown"],
+        "type": [str(row.get("type") or kind.title())],
+    }
+
+
+ANALYSIS_DIMENSIONS = [
+    "container", "video_codec", "codec", "audio_codec", "resolution",
+    "file_size_group", "duration_group", "bitrate_group",
+    "quality_grade", "quality_score", "audio_language",
+    "subtitle_language", "type",
+]
+
+
+def analysis_facets(rows, kind):
+    facets = {dim: {} for dim in ANALYSIS_DIMENSIONS}
+    for row in rows:
+        values = row_analysis_values(row, kind)
+        size = int(row.get("file_size") or 0)
+        for dim, vals in values.items():
+            if dim not in facets:
+                continue
+            for val in vals:
+                entry = facets[dim].setdefault(val, {"value": val, "count": 0, "bytes": 0})
+                entry["count"] += 1
+                entry["bytes"] += size
+    return {
+        dim: sorted(entries.values(), key=lambda e: (-e["count"], e["value"]))
+        for dim, entries in facets.items()
+    }
+
+
 @app.route("/api/report")
 def availability_report():
     kind = requested_kind()
@@ -4382,6 +4703,181 @@ def availability_report():
         "duplicates": sum(1 for r in rows if r.get("duplicate")),
         "last_updated": max([str(r.get("last_seen") or "") for r in rows], default=""),
     })
+
+
+@app.route("/api/analysis")
+def analysis_overview():
+    kind = requested_kind()
+    rows = list(rows_for_kind(kind))
+    return jsonify({"kind": kind, "total": len(rows),
+                    "facets": analysis_facets(rows, kind)})
+
+
+@app.route("/api/analysis/files")
+def analysis_files():
+    kind = requested_kind()
+    dim = request.args.get("dim", "")
+    value = request.args.get("value", "")
+    if dim not in ANALYSIS_DIMENSIONS:
+        return jsonify({"ok": False, "message": "Unknown dimension."}), 400
+    rows = list(rows_for_kind(kind))
+    matched = []
+    for row in rows:
+        if value in row_analysis_values(row, kind).get(dim, []):
+            matched.append({
+                "title": row.get("matched") or row.get("title") or "",
+                "filepath": row.get("filepath", ""),
+                "file_size": int(row.get("file_size") or 0),
+                "codec": row.get("codec") or "",
+                "resolution": row.get("resolution") or row.get("probed_resolution") or "",
+                "duration_sec": _row_duration_sec(row),
+                "bitrate_bps": _row_bitrate_bps(row),
+                "quality_score": media_quality_score(row, kind),
+                "container": row_analysis_values(row, kind)["container"][0],
+            })
+    matched.sort(key=lambda r: -r["file_size"])
+    return jsonify({"kind": kind, "dim": dim, "value": value,
+                    "total": len(matched), "files": matched[:200]})
+
+
+def _analysis_metric(row, kind, metric):
+    if metric == "duration_sec":
+        return _row_duration_sec(row)
+    if metric == "file_size":
+        return float(row.get("file_size") or 0)
+    if metric == "bitrate_bps":
+        return float(_row_bitrate_bps(row))
+    if metric == "quality_score":
+        return float(media_quality_score(row, kind))
+    if metric == "year":
+        try:
+            return float(row.get("year") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
+
+
+@app.route("/api/analysis/plot")
+def analysis_plot():
+    kind = requested_kind()
+    allowed = ("duration_sec", "file_size", "bitrate_bps", "quality_score", "year")
+    x_metric = request.args.get("x", "duration_sec")
+    y_metric = request.args.get("y", "file_size")
+    if x_metric not in allowed or y_metric not in allowed:
+        return jsonify({"ok": False, "message": "Unknown metric."}), 400
+    points = []
+    for r in rows_for_kind(kind):
+        x_val = _analysis_metric(r, kind, x_metric)
+        y_val = _analysis_metric(r, kind, y_metric)
+        if x_val > 0 and y_val > 0:
+            points.append({
+                "x": x_val, "y": y_val,
+                "title": r.get("matched") or r.get("title") or "",
+                "filepath": r.get("filepath", ""),
+            })
+    total = len(points)
+    if total > 5000:  # evenly sample so the payload stays light
+        step = total / 5000
+        points = [points[int(i * step)] for i in range(5000)]
+    return jsonify({"kind": kind, "x": x_metric, "y": y_metric,
+                    "total": total, "points": points})
+
+
+def ffprobe_streams(path):
+    """Full stream inventory via ffprobe (codecs, languages, bitrates)."""
+    if not shutil_which("ffprobe"):
+        return {}
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json",
+             "-show_format", "-show_streams", path],
+            capture_output=True, text=True, timeout=20)
+        data = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    fmt = data.get("format") or {}
+    streams = data.get("streams") or []
+
+    def _int(value):
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    video = next((s for s in streams if s.get("codec_type") == "video"), {})
+    audios = [s for s in streams if s.get("codec_type") == "audio"]
+    subs = [s for s in streams if s.get("codec_type") == "subtitle"]
+
+    def _langs(items):
+        out = []
+        for item in items:
+            tags = item.get("tags") or {}
+            lang = tags.get("language") or ""
+            if lang and lang.lower() not in ("und", "unknown"):
+                out.append(lang)
+        return list(dict.fromkeys(out))
+
+    try:
+        duration = float(fmt.get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if not streams and not fmt.get("format_name"):
+        return {}
+    fmt_name = str(fmt.get("format_name") or "").split(",")[0].strip()
+    container_map = {"matroska": "MKV", "mov": "MOV", "mp3": "MP3",
+                     "ogg": "OGG", "flac": "FLAC", "wav": "WAV"}
+    container = container_map.get(fmt_name.lower(), fmt_name.upper())
+    width, height = _int(video.get("width")), _int(video.get("height"))
+    return {
+        "probed_duration_sec": duration,
+        "container": container,
+        "video_codec": str(video.get("codec_name") or ""),
+        "probed_resolution": f"{width}x{height}" if width and height else "",
+        "video_bitrate": _int(video.get("bit_rate")),
+        "audio_bitrate": max((_int(s.get("bit_rate")) for s in audios), default=0),
+        "audio_codecs": list(dict.fromkeys(
+            str(s.get("codec_name")) for s in audios if s.get("codec_name"))),
+        "audio_languages": _langs(audios),
+        "subtitle_languages": _langs(subs),
+        "bitrate": _int(fmt.get("bit_rate")),
+    }
+
+
+@app.route("/api/analysis/probe", methods=["POST"])
+def analysis_probe():
+    data = request.get_json(silent=True) or {}
+    kind = data.get("library") if data.get("library") in LIBRARY_KINDS else requested_kind()
+    if not shutil_which("ffprobe"):
+        return jsonify({"ok": False,
+                        "message": "ffprobe was not found. Install ffmpeg to probe files."}), 400
+    rows = {r.get("filepath"): r for r in rows_for_kind(kind) if r.get("filepath")}
+    wanted = data.get("paths")
+    if isinstance(wanted, list) and wanted:
+        targets = [p for p in wanted if p in rows]
+    else:
+        targets = list(rows)
+    probed = {"n": 0, "failed": 0}
+
+    def _probe(path):
+        info = ffprobe_streams(path)
+        if not info:
+            probed["failed"] += 1
+            return
+        row = rows[path]
+        updates = {k: v for k, v in info.items()
+                   if v not in (None, "", []) and v != 0}
+        row.update(updates)
+        entry = cache_for_kind(kind).get(path)
+        if isinstance(entry, dict):
+            if isinstance(entry.get("row"), dict):
+                entry["row"].update(updates)
+            _db_put(kind, path, entry)
+        probed["n"] += 1
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_probe, targets))
+    return jsonify({"ok": True, "probed": probed["n"], "failed": probed["failed"],
+                    "total": len(targets)})
 
 
 def _make_pdf_bytes(title, lines):
