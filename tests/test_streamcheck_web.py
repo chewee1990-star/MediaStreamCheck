@@ -480,8 +480,13 @@ class WebApiTests(unittest.TestCase):
                     json.load(fh).get("spotify_client_secret"), "posted-value")
 
     def test_33_credential_endpoints(self):
-        old_validate = web.engine.validate_api_key
-        web.engine.validate_api_key = lambda k: k == "good-key"
+        class FakeResponse:
+            def __init__(self, status_code):
+                self.status_code = status_code
+
+        old_get = web.requests.get
+        web.requests.get = lambda url, params=None, timeout=None: FakeResponse(
+            200 if params["api_key"] == "good-key" else 401)
         try:
             r = self.client.post("/api/credentials/test/tmdb",
                                  json={"api_key": "bad"})
@@ -494,7 +499,7 @@ class WebApiTests(unittest.TestCase):
             r = self.client.post("/api/credentials/test/youtube", json={})
             self.assertIn("ok", r.get_json())
         finally:
-            web.engine.validate_api_key = old_validate
+            web.requests.get = old_get
 
     def test_34_typed_sse_and_logging(self):
         from logging.handlers import RotatingFileHandler
@@ -895,6 +900,54 @@ class WebApiTests(unittest.TestCase):
             for attr in ("_fetch_tmdb_by_id", "_cached_provider", "_service_links"):
                 if attr in web.engine.__dict__:
                     del web.engine.__dict__[attr]
+
+    def test_51_tmdb_credential_test(self):
+        class FakeResponse:
+            def __init__(self, status_code):
+                self.status_code = status_code
+
+        old_get = web.requests.get
+        calls = {"n": 0}
+
+        def fake_get(url, params=None, timeout=None):
+            calls["n"] += 1
+            self.assertEqual(timeout, 10)
+            return FakeResponse(200 if params["api_key"] == "good-key" else 401)
+
+        old_gai = web._orig_getaddrinfo
+        try:
+            web.requests.get = fake_get
+            r = self.client.post("/api/credentials/test/tmdb",
+                                 json={"api_key": "good-key"})
+            self.assertTrue(r.get_json()["ok"])
+            r = self.client.post("/api/credentials/test/tmdb",
+                                 json={"api_key": "bad-key"})
+            data = r.get_json()
+            self.assertFalse(data["ok"])
+            self.assertIn("rejected", data["message"])
+            r = self.client.post("/api/credentials/test/tmdb",
+                                 json={"api_key": "eyJhbGciOiJIUzI1NiJ9.x.y"})
+            self.assertIn("v4 Read Access Token", r.get_json()["message"])
+            # Timeout surfaces quickly as a clear message, not a hang.
+            def raising_get(*a, **k):
+                raise web.requests.Timeout("slow")
+
+            web.requests.get = raising_get
+            r = self.client.post("/api/credentials/test/tmdb",
+                                 json={"api_key": "good-key"})
+            self.assertIn("Timed out", r.get_json()["message"])
+        finally:
+            web.requests.get = old_get
+        # IPv4-first ordering keeps broken-IPv6 networks from stalling.
+        try:
+            web._orig_getaddrinfo = lambda *a, **k: [
+                (web.socket.AF_INET6, web.socket.SOCK_STREAM, 6, "", ("::1", 443)),
+                (web.socket.AF_INET, web.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+            ]
+            infos = web._getaddrinfo_ipv4_first("example.com", 443)
+            self.assertEqual(infos[0][0], web.socket.AF_INET)
+        finally:
+            web._orig_getaddrinfo = old_gai
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ import os
 import queue
 import random
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -53,6 +54,20 @@ from streamcheck_providers import (  # noqa: E402,F401
     parse_google_books, parse_itunes_songs, parse_musicbrainz_recordings,
     parse_open_library, parse_spotify_audiobooks, parse_spotify_tracks,
 )
+
+# Prefer IPv4 for outbound requests. Some networks advertise AAAA records
+# (e.g. TMDb/CloudFront) but route IPv6 badly, and Python/urllib3 then
+# stalls for minutes trying each IPv6 address before falling back — the
+# wizard's "Testing…" appeared hung even though IPv4 answers in <1s.
+_orig_getaddrinfo = socket.getaddrinfo
+
+
+def _getaddrinfo_ipv4_first(host, port, family=0, type=0, proto=0, flags=0):
+    infos = _orig_getaddrinfo(host, port, family, type, proto, flags)
+    return sorted(infos, key=lambda info: 0 if info[0] == socket.AF_INET else 1)
+
+
+socket.getaddrinfo = _getaddrinfo_ipv4_first
 
 try:
     from rapidfuzz import fuzz
@@ -3490,12 +3505,38 @@ def test_tmdb_credentials():
     key = _effective_posted(request.get_json(silent=True), "api_key")
     if not key:
         return jsonify({"ok": False, "message": "No TMDb API key entered."})
+    if (key.startswith("eyJ") and key.count(".") >= 2) or len(key) > 60:
+        return jsonify({"ok": False,
+                        "message": "That looks like a v4 Read Access Token. "
+                                   "This app needs the v3 API Key (32 characters) "
+                                   "from TMDb API settings."})
+    # Single short attempt: the scan retry helper can legitimately take a
+    # minute (4 attempts + backoff), which looks hung in a wizard dialog.
     try:
-        ok = bool(engine.validate_api_key(key))
+        response = requests.get(
+            "https://api.themoviedb.org/3/configuration",
+            params={"api_key": key}, timeout=10)
+    except requests.Timeout:
+        return jsonify({"ok": False,
+                        "message": "Timed out after 10 seconds reaching TMDb. "
+                                   "Check your internet connection and try again."})
+    except requests.ConnectionError as exc:
+        return jsonify({"ok": False,
+                        "message": f"Could not reach api.themoviedb.org: {exc}"})
     except requests.RequestException as exc:
         return jsonify({"ok": False, "message": f"Connection error: {exc}"})
-    return jsonify({"ok": ok,
-                    "message": "TMDb accepted the key." if ok else "TMDb rejected the key."})
+    status = response.status_code
+    if status == 200:
+        return jsonify({"ok": True, "message": "TMDb accepted the key."})
+    if status in (401, 403):
+        return jsonify({"ok": False,
+                        "message": "TMDb rejected the key (401). Copy the v3 "
+                                   "API Key exactly — no spaces."})
+    if status == 429:
+        return jsonify({"ok": False,
+                        "message": "TMDb rate limit (429). Wait a moment and retry."})
+    return jsonify({"ok": False,
+                    "message": f"TMDb returned HTTP {status}. Try again shortly."})
 
 
 @app.route("/api/credentials/test/spotify", methods=["POST"])

@@ -2197,19 +2197,37 @@ function wizMsg(m) {
   const el = $("wizMsg");
   if (el) el.textContent = m;
 }
-async function wizTest(path, body) {
+async function wizTest(path, body, btn) {
   wizMsg("Testing…");
+  const label = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Testing…";
+  }
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 20000);
   try {
     const r = await api(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      signal: ctl.signal,
     });
     wizMsg((r.ok ? "✓ " : "✗ ") + (r.message || ""));
     return r;
   } catch (e) {
-    wizMsg("✗ " + e.message);
-    return { ok: false, message: e.message };
+    const msg =
+      e.name === "AbortError"
+        ? "Timed out after 20 seconds. Check your connection and try again."
+        : e.message;
+    wizMsg("✗ " + msg);
+    return { ok: false, message: msg };
+  } finally {
+    clearTimeout(timer);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
   }
 }
 async function wizInstallYt() {
@@ -2264,10 +2282,14 @@ const WIZ_STEPS = [
   <div class="row"><label>API key</label><input id="wizApiKey" type="password" value="${esc($("apiKey").value || "")}"></div>
   <button class="btn sm" id="wizTestTmdb">Test TMDb key</button>`,
     setup: () => {
-      $("wizTestTmdb").onclick = async () => {
-        wizResults.tmdb = await wizTest("/api/credentials/test/tmdb", {
-          api_key: $("wizApiKey").value,
-        });
+      $("wizTestTmdb").onclick = async (e) => {
+        wizResults.tmdb = await wizTest(
+          "/api/credentials/test/tmdb",
+          {
+            api_key: $("wizApiKey").value,
+          },
+          e.currentTarget,
+        );
       };
     },
   },
@@ -2284,12 +2306,16 @@ const WIZ_STEPS = [
   <div class="row"><label>Market</label><select id="wizSpotMarket">${["GB", "US", "CA", "AU", "IE", "DE", "FR"].map((m) => `<option ${m === ($("spotifyMarket").value || "GB") ? "selected" : ""}>${m}</option>`).join("")}</select></div>
   <button class="btn sm" id="wizTestSpotify">Test Spotify credentials</button>`,
     setup: () => {
-      $("wizTestSpotify").onclick = async () => {
-        wizResults.spotify = await wizTest("/api/credentials/test/spotify", {
-          spotify_client_id: $("wizSpotId").value,
-          spotify_client_secret: $("wizSpotSecret").value,
-          spotify_market: $("wizSpotMarket").value,
-        });
+      $("wizTestSpotify").onclick = async (e) => {
+        wizResults.spotify = await wizTest(
+          "/api/credentials/test/spotify",
+          {
+            spotify_client_id: $("wizSpotId").value,
+            spotify_client_secret: $("wizSpotSecret").value,
+            spotify_market: $("wizSpotMarket").value,
+          },
+          e.currentTarget,
+        );
       };
     },
   },
@@ -2303,10 +2329,14 @@ const WIZ_STEPS = [
   <button class="btn sm" id="wizTestYt">Test YouTube setup</button>`,
     setup: () => {
       $("wizInstallYt").onclick = wizInstallYt;
-      $("wizTestYt").onclick = async () => {
-        wizResults.youtube = await wizTest("/api/credentials/test/youtube", {
-          youtube_api_key: $("wizYtKey").value,
-        });
+      $("wizTestYt").onclick = async (e) => {
+        wizResults.youtube = await wizTest(
+          "/api/credentials/test/youtube",
+          {
+            youtube_api_key: $("wizYtKey").value,
+          },
+          e.currentTarget,
+        );
       };
     },
   },
@@ -2319,10 +2349,11 @@ const WIZ_STEPS = [
   <div class="row"><label>OMDb key</label><input id="wizOmdb" type="password" value="${esc($("omdbKey").value || "")}" placeholder="optional"></div>
   <p class="muted">Trakt/OMDb keys also live in the TMDb &amp; matching card.</p>`,
     setup: () => {
-      $("wizTestCv").onclick = async () => {
+      $("wizTestCv").onclick = async (e) => {
         wizResults.comicvine = await wizTest(
           "/api/credentials/test/comicvine",
           { comicvine_key: $("wizCvKey").value },
+          e.currentTarget,
         );
       };
     },
