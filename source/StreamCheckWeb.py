@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "3.2.3"
+APP_VERSION = "3.2.4"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -3450,9 +3450,15 @@ def status():
     with STATE_LOCK:
         payload = dict(STATE)
         payload["errors"] = list(STATE["errors"][-40:])
-    payload["services"] = all_services(rows_for_kind(payload.get("library_kind", "video")))
+    services_kind = request.args.get("library")
+    if services_kind not in LIBRARY_KINDS:
+        services_kind = payload.get("library_kind", "video")
     payload["next_schedule"] = next_schedule(apply_env_secrets(load_config()))
     payload.update(_status_extras())
+    # After extras (which carry the scan-kind services) so a ?library=
+    # request always wins, and tell the client which library they belong to.
+    payload["services"] = all_services(rows_for_kind(services_kind))
+    payload["services_kind"] = services_kind
     return jsonify(payload)
 
 
@@ -3828,6 +3834,9 @@ def test_server():
     kind = data.get("kind", "Plex")
     base = (data.get("url") or "").rstrip("/")
     token = data.get("token", "")
+    if not base.startswith(("http://", "https://")):
+        return jsonify({"ok": False,
+                        "message": "Enter a valid server URL (http://… or https://…)."})
     try:
         if kind == "Plex":
             result = engine._request_with_retry(
@@ -3841,7 +3850,7 @@ def test_server():
         result.raise_for_status()
         return jsonify({"ok": True})
     except Exception as exc:
-        return jsonify({"ok": False, "message": str(exc)}), 400
+        return jsonify({"ok": False, "message": str(exc)[:200]})
 
 
 @app.route("/api/scan", methods=["POST"])
@@ -5143,13 +5152,19 @@ def health():
     return jsonify(health_data(requested_kind()))
 
 
+_ALBUM_TRACKS_CACHE = {}
+
+
 @app.route("/api/albums/tracks")
 def album_tracks():
-    """MusicBrainz tracklist for an album, for missing-track checks."""
+    """MusicBrainz tracklist for an album, for missing-track checks (cached)."""
     album = request.args.get("album", "")
     artist = request.args.get("artist", "")
     if not album:
         return jsonify({"tracks": [], "error": "album required"}), 400
+    cache_key = (album.strip().lower(), artist.strip().lower())
+    if cache_key in _ALBUM_TRACKS_CACHE:
+        return jsonify(_ALBUM_TRACKS_CACHE[cache_key])
     query = f'release:"{album}"'
     if artist:
         query += f' AND artist:"{artist}"'
@@ -5181,9 +5196,12 @@ def album_tracks():
                 "title": recording.get("title") or track.get("title", ""),
                 "duration_sec": int((recording.get("length") or track.get("length") or 0) / 1000),
             })
-    return jsonify({"tracks": tracks, "release": release.get("title", album),
-                    "url": f"https://musicbrainz.org/release/{release.get('id','')}",
-                    "source": "MusicBrainz"})
+    payload = {"tracks": tracks, "release": release.get("title", album),
+               "url": f"https://musicbrainz.org/release/{release.get('id','')}",
+               "source": "MusicBrainz"}
+    if tracks:
+        _ALBUM_TRACKS_CACHE[cache_key] = payload
+    return jsonify(payload)
 
 
 @app.route("/api/audiobooks/chapters")

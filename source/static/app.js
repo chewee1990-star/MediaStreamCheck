@@ -481,6 +481,14 @@ function updateScanPanel(s) {
 }
 function applyLibraryKind(reload = true) {
   const k = libraryKind;
+  // Service/codec options are per-library; reset so the previous library's
+  // values don't linger in the filters.
+  knownServices = [];
+  knownCodecs = [];
+  const sf = $("serviceFilter");
+  if (sf) sf.innerHTML = "<option>All services</option>";
+  const cf = $("codecFilter");
+  if (cf) cf.innerHTML = "<option>All codecs</option>";
   $("musicCard").style.display = k === "music" ? "block" : "none";
   $("audiobookCard").style.display = k === "audiobook" ? "block" : "none";
   $("comicCard").style.display = k === "comic" ? "block" : "none";
@@ -737,7 +745,10 @@ async function loadResults(reset = true) {
     p.set("sort", sortKey);
     p.set("dir", String(sortDir));
   }
-  const ps = $("pageSize") ? $("pageSize").value : "all";
+  // Queue-text filtering is client-side, so fetch the full set while a
+  // queue filter is active (otherwise it would only search the current page).
+  const ps = queueFilterText ? "all" : $("pageSize") ? $("pageSize").value : "all";
+  const completeSet = ps === "all";
   if (ps !== "all") {
     p.set("limit", ps);
     p.set("offset", String(page * parseInt(ps)));
@@ -760,9 +771,13 @@ async function loadResults(reset = true) {
       ...(r.streaming_names || []),
       ...(r.rent_buy_names || []),
       ...(r.provider_names || []),
+      ...((r.music_providers || r.audio_providers || r.comic_providers || r.providers_list || []).map(
+        (h) => h?.name,
+      ).filter(Boolean)),
     ]),
+    completeSet,
   );
-  updateCodecOptions(rows.map((r) => r.codec));
+  updateCodecOptions(rows.map((r) => r.codec), completeSet);
   if (reset) selected.clear();
   cursor = displayRowsFor(rows).length ? Math.min(Math.max(cursor, 0), displayRowsFor(rows).length - 1) : -1;
   renderQueue();
@@ -900,6 +915,10 @@ function queueEmptyText() {
   if (queue === "duplicates") return "No duplicates found in this library.";
   if (queue === "safe_to_delete")
     return "Nothing is safe to delete yet — items streaming on your subscribed services will appear here.";
+  if (queue === "rent_or_buy")
+    return "Nothing is rent-or-buy only right now — everything here is streaming on your services, kept local, or waiting review.";
+  if (queue === "keep_local")
+    return "Nothing is marked Keep Local yet — lock a file with Keep Local (L key or button) and it will be pinned here, safe from Safe-to-Delete verdicts.";
   return LIBRARY_VIEWS[libraryKind].empty;
 }
 function renderQueue() {
@@ -1092,7 +1111,8 @@ async function openQuarantine(paths) {
       showUndoBtn();
       closeModal();
       toast(`Quarantined ${r.count} item(s) · ${fmtBytes(r.bytes)}`);
-      loadResults();
+      if (document.body.classList.contains("utility-open")) showAnalyser();
+      else loadResults();
     } catch (e) {
       toast("Quarantine failed: " + e.message);
     }
@@ -1135,7 +1155,8 @@ async function openDelete(paths) {
       closeModal();
       toast(`Deleted ${r.count} item(s) · ${fmtBytes(r.bytes)}${r.failed ? ` · ${r.failed} failed` : ""}`);
       selected.clear();
-      loadResults();
+      if (document.body.classList.contains("utility-open")) showAnalyser();
+      else loadResults();
     } catch (e) {
       toast("Delete failed: " + e.message);
     }
@@ -1153,10 +1174,15 @@ function bindQueueUI() {
       loadResults();
     };
   });
+  let queueFilterTimer = null;
   $("queueFilter").addEventListener("input", (e) => {
     queueFilterText = e.target.value.trim().toLowerCase();
     cursor = -1;
     renderQueue();
+    // Reload the full set (debounced) so filtering searches the whole
+    // queue, not just the currently loaded page.
+    clearTimeout(queueFilterTimer);
+    queueFilterTimer = setTimeout(() => loadResults(false), 450);
   });
   $("sortSelect").onchange = (e) => {
     const [k, d] = e.target.value.split(":");
@@ -2721,7 +2747,7 @@ function codecBase(v) {
     .trim()
     .toUpperCase();
 }
-function updateCodecOptions(names) {
+function updateCodecOptions(names, replace = false) {
   const sel = $("codecFilter");
   if (!sel) return;
   let cur = sel.value;
@@ -2730,7 +2756,10 @@ function updateCodecOptions(names) {
     if (urlCodec) cur = urlCodec.toUpperCase();
   }
   const merged = [
-    ...new Set([...(knownCodecs || []), ...(names || []).map(codecBase)]),
+    ...new Set([
+      ...(replace ? [] : knownCodecs || []),
+      ...(names || []).map(codecBase),
+    ]),
   ]
     .filter(Boolean)
     .sort();
@@ -2740,7 +2769,7 @@ function updateCodecOptions(names) {
   sel.innerHTML = opts.map((o) => `<option>${esc(o)}</option>`).join("");
   sel.value = cur && opts.includes(cur) ? cur : "All codecs";
 }
-function updateServiceOptions(names) {
+function updateServiceOptions(names, replace = false) {
   const sel = $("serviceFilter");
   if (!sel) return;
   let cur = sel.value;
@@ -2748,7 +2777,9 @@ function updateServiceOptions(names) {
     const urlSvc = new URLSearchParams(location.search).get("service");
     if (urlSvc) cur = urlSvc;
   }
-  const merged = [...new Set([...(knownServices || []), ...(names || [])])].sort();
+  const merged = [
+    ...new Set([...(replace ? [] : knownServices || []), ...(names || [])]),
+  ].sort();
   knownServices = merged;
   const opts = ["All services", ...merged];
   if (cur && cur !== "All services" && !merged.includes(cur)) opts.push(cur);
@@ -2773,7 +2804,13 @@ function applyState(s) {
     $("pauseBtn").style.display = "none";
     loadResults();
   }
-  if (s.services?.length) updateServiceOptions(s.services);
+  if (s.services) {
+    const kindMismatch =
+      (s.services_kind && s.services_kind !== libraryKind) ||
+      (s.scanning && s.library_kind && s.library_kind !== libraryKind);
+    if (!kindMismatch && (s.services.length || s.services_kind === libraryKind))
+      updateServiceOptions(s.services, true);
+  }
   refreshStepper(s);
   updateScanPanel(s);
 }
@@ -2840,7 +2877,7 @@ function connectEvents() {
   // refresh scan progress from /api/status every 5 seconds.
   setInterval(async () => {
     try {
-      const s = await api("/api/status");
+      const s = await api("/api/status?library=" + libraryKind);
       if (
         s &&
         (!lastState ||
@@ -2949,6 +2986,10 @@ const WIZ_STEPS = [
   <button class="btn sm" id="wizTestTmdb">Test TMDb key</button>`,
     setup: () => {
       $("wizTestTmdb").onclick = async (e) => {
+        if (!$("wizApiKey").value.trim()) {
+          wizMsg("✗ No TMDb API key entered.");
+          return;
+        }
         wizResults.tmdb = await wizTest(
           "/api/credentials/test/tmdb",
           {
@@ -2973,6 +3014,10 @@ const WIZ_STEPS = [
   <button class="btn sm" id="wizTestSpotify">Test Spotify credentials</button>`,
     setup: () => {
       $("wizTestSpotify").onclick = async (e) => {
+        if (!$("wizSpotId").value.trim() && !$("wizSpotSecret").value.trim()) {
+          wizMsg("✗ Enter both the Client ID and Client Secret.");
+          return;
+        }
         wizResults.spotify = await wizTest(
           "/api/credentials/test/spotify",
           {
@@ -3016,6 +3061,10 @@ const WIZ_STEPS = [
   <p class="muted">Trakt/OMDb keys also live in the TMDb &amp; matching card.</p>`,
     setup: () => {
       $("wizTestCv").onclick = async (e) => {
+        if (!$("wizCvKey").value.trim()) {
+          wizMsg("✗ No ComicVine key entered.");
+          return;
+        }
         wizResults.comicvine = await wizTest(
           "/api/credentials/test/comicvine",
           { comicvine_key: $("wizCvKey").value },

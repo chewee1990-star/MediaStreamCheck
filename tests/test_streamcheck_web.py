@@ -1404,6 +1404,32 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("body[data-step=\"2\"].utility-open #utilityView", css)
         self.assertRegex(css, r"#utilityView\s*\{[^}]*height:\s*100%")
 
+    def test_69_audit_fixes(self):
+        # Server test with no URL fails fast with a clean message (HTTP 200).
+        r = self.client.post("/api/server/test", json={
+            "kind": "Plex", "url": "", "token": ""})
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.get_json()["ok"])
+        self.assertIn("valid server URL", r.get_json()["message"])
+        # Status services honour the requested library.
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{"filepath": r"C:\m\a.mp3", "title": "A",
+                           "matched": "A", "type": "Music",
+                           "provider_names": ["Spotify"],
+                           "streaming_names": ["Spotify"], "file_size": 1}]
+        try:
+            r = self.client.get("/api/status?library=music").get_json()
+            self.assertIn("Spotify", r["services"])
+        finally:
+            web.MUSIC_ROWS = old_rows
+        # Frontend audit fixes are present.
+        js = open(os.path.join(ROOT, "source", "static", "app.js"),
+                  encoding="utf-8").read()
+        self.assertIn("rent-or-buy only right now", js)
+        self.assertIn("Nothing is marked Keep Local yet", js)
+        self.assertIn("queueFilterTimer", js)
+        self.assertIn("Enter both the Client ID and Client Secret.", js)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
