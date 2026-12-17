@@ -751,6 +751,13 @@ async function loadResults(reset = true) {
     if ($("pageInfo")) $("pageInfo").textContent = "";
     $("counts").textContent = `${rows.length} shown`;
   }
+  updateServiceOptions(
+    rows.flatMap((r) => [
+      ...(r.streaming_names || []),
+      ...(r.rent_buy_names || []),
+      ...(r.provider_names || []),
+    ]),
+  );
   if (reset) selected.clear();
   cursor = displayRowsFor(rows).length ? Math.min(Math.max(cursor, 0), displayRowsFor(rows).length - 1) : -1;
   renderQueue();
@@ -1084,6 +1091,49 @@ async function openQuarantine(paths) {
     }
   };
 }
+async function openDelete(paths) {
+  if (!paths.length) {
+    toast("Select at least one item first");
+    return;
+  }
+  let dry;
+  try {
+    dry = await api("/api/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths }),
+    });
+  } catch (e) {
+    toast("Delete preview failed: " + e.message);
+    return;
+  }
+  showModal(
+    "Delete files permanently?",
+    `<p>These files will be <b>permanently deleted</b> from disk. This cannot be undone — consider Quarantine if you might want them back.</p>
+   <p><b>${dry.count} files · ${fmtBytes(dry.bytes)}</b></p>
+   <pre>${esc(dry.items.slice(0, 20).map((i) => `${middlTruncate(i.path, 70)} (${fmtBytes(i.bytes)})`).join("\n"))}</pre>
+   ${dry.items.length > 20 ? `<p class="muted">…and ${dry.items.length - 20} more</p>` : ""}
+   <div style="display:flex;gap:8px;margin-top:14px">
+     <button class="btn sm danger" id="delConfirm">Delete permanently</button>
+     <button class="btn sm ghost" onclick="closeModal()">Cancel</button>
+   </div>`,
+  );
+  $("delConfirm").onclick = async () => {
+    try {
+      const r = await api("/api/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths, confirm: true }),
+      });
+      closeModal();
+      toast(`Deleted ${r.count} item(s) · ${fmtBytes(r.bytes)}${r.failed ? ` · ${r.failed} failed` : ""}`);
+      selected.clear();
+      loadResults();
+    } catch (e) {
+      toast("Delete failed: " + e.message);
+    }
+  };
+}
 function bindQueueUI() {
   document.querySelectorAll(".rail-item[data-queue]").forEach((b) => {
     b.classList.toggle("active", b.dataset.queue === queue);
@@ -1138,6 +1188,7 @@ function bindQueueUI() {
   $("bulkExportBtn").onclick = downloadSelectedCsv;
   $("bulkRecheckBtn").onclick = () => recheckPaths([...selected]);
   $("bulkQuarantineBtn").onclick = () => openQuarantine([...selected]);
+  $("bulkDeleteBtn").onclick = () => openDelete([...selected]);
   $("railSettingsBtn").onclick = () => showStep(1);
   $("shortcutsBtn").onclick = () => showShortcuts();
   const rr = $("regionRail");
@@ -1481,7 +1532,6 @@ function localCardHtml(r) {
   ];
   if (ids) fields.push(["IDs", esc(ids)]);
   return `<div class="insp-card"><h3>Local file</h3>
-  ${mediaPlayerHtml(r)}
   ${art ? `<img src="${esc(art)}" alt="" style="width:100%;border-radius:10px;margin-bottom:10px">` : ""}
   <p class="mono file-path" title="${esc(r.filepath)}">${esc(r.filepath)}</p>
   <button class="btn sm ghost" id="inspCopy">Copy path</button>
@@ -1583,6 +1633,10 @@ const HELP_TEXT = {
   bulkRecheckBtn: "Re-check all ticked items against providers now.",
   bulkQuarantineBtn:
     "Move all ticked files to quarantine after a dry-run confirmation. Undo restores them.",
+  bulkDeleteBtn:
+    "Permanently delete all ticked files from disk after confirmation. This cannot be undone.",
+  inspDelete:
+    "Permanently delete this file from disk after confirmation. This cannot be undone — use Quarantine if you might want it back.",
 };
 function decorateHelpButtons(scope) {
   if (!scope) return;
@@ -1617,6 +1671,7 @@ function wireInspectorActions(r) {
   on("inspKeep", () => setDecisionPaths([r.filepath], "keep_local"));
   on("inspUnlock", () => setDecisionPaths([r.filepath], null));
   on("inspQuarantine", () => openQuarantine([r.filepath]));
+  on("inspDelete", () => openDelete([r.filepath]));
   on("inspRematch", () => rematchRow(r));
   on("inspFolder", () =>
     openTarget(r.filepath, libraryKind === "audiobook" ? "folder" : "file"),
@@ -1669,6 +1724,7 @@ function renderInspector(r) {
          <button class="btn sm" id="inspRetry">Retry</button>
          <button class="btn sm" id="inspManual">Manual search</button>
        </div>
+       <h3 style="margin-top:14px">Preview</h3>${mediaPlayerHtml(r)}
      </div></div>`;
     renderInspectorActions(
       `<div class="action-row">
@@ -1689,7 +1745,8 @@ function renderInspector(r) {
   if (bucket === "needs_review") {
     body.innerHTML = `${head}<div class="insp-cards">
      ${localCardHtml(r)}
-     <div class="insp-card"><h3>Ranked streaming matches</h3><div id="candList"><p class="muted">Loading candidates…</p></div></div>
+     <div class="insp-card"><h3>Ranked streaming matches</h3><div id="candList"><p class="muted">Loading candidates…</p></div>
+     <h3 style="margin-top:14px">Preview</h3>${mediaPlayerHtml(r)}</div>
     </div>`;
     renderInspectorActions(
       `<div class="action-row">
@@ -1713,11 +1770,13 @@ function renderInspector(r) {
      <div class="insp-card"><h3>Availability in ${esc(config.region || "GB")}</h3>
        ${offersTableHtml(r)}
        <p class="muted" style="font-size:11px;margin-top:8px">Last checked ${esc(String(r.last_checked_at || r.last_seen || "—").slice(0, 16).replace("T", " "))}${r.stale ? ' · <span class="pill review">stale — re-check recommended</span>' : ""}</p>
+       <h3 style="margin-top:14px">Preview</h3>${mediaPlayerHtml(r)}
      </div>
    </div>`;
   renderInspectorActions(
     `<div class="action-row">
      ${bucket === "safe_to_delete" ? '<button class="btn sm danger" id="inspQuarantine">Move to Quarantine</button>' : ""}
+     <button class="btn sm danger" id="inspDelete">Delete File</button>
      ${r.user_locked ? '<button class="btn sm" id="inspUnlock">Unlock (allow streaming verdict)</button>' : '<button class="btn sm" id="inspKeep">Lock as Keep Local [L]</button>'}
      <button class="btn sm" id="inspRematch">Rematch</button>
      <button class="btn sm" id="inspFolderBtn">Open Folder</button>
@@ -2113,39 +2172,91 @@ async function showAnalyser() {
     showModal("Media Analyser", `<p class="muted">Could not load: ${esc(e.message)}</p>`);
     return;
   }
-  const facets = ANALYSIS_DIMS.filter(([dim]) => (d.facets[dim] || []).length)
-    .map(([dim, label]) => {
-      const chips = d.facets[dim]
-        .slice(0, 40)
-        .map(
-          (f) =>
-            `<button type="button" class="chip facet-chip" data-dim="${esc(dim)}" data-value="${esc(f.value)}">${esc(f.value)} · ${f.count}</button>`,
-        )
-        .join("");
-      return `<div class="facet-dim"><h4>${esc(label)}</h4><div class="facet-values">${chips}</div></div>`;
-    })
+  const facets = d.facets || {};
+  const totalBytes = (facets.container || []).reduce((a, f) => a + (f.bytes || 0), 0);
+  const gradeAB = (facets.quality_grade || [])
+    .filter((f) => f.value === "A" || f.value === "B")
+    .reduce((a, f) => a + f.count, 0);
+  const tiles = [
+    ["Files", d.total.toLocaleString()],
+    ["Total size", fmtBytes(totalBytes)],
+    ["Containers", (facets.container || []).length],
+    ["Quality A/B", gradeAB.toLocaleString()],
+  ]
+    .map(
+      ([label, v]) =>
+        `<div class="ana-tile"><div class="ana-tile-v">${esc(v)}</div><div class="ana-tile-l">${esc(label)}</div></div>`,
+    )
     .join("");
+  const barCard = (title, dim) => {
+    const entries = (facets[dim] || []).slice(0, 14);
+    if (!entries.length) return "";
+    const max = Math.max(...entries.map((f) => f.count), 1);
+    const rows = entries
+      .map(
+        (f) =>
+          `<button type="button" class="ana-row facet-chip" data-dim="${esc(dim)}" data-value="${esc(f.value)}"><span class="ana-label" title="${esc(f.value)}">${esc(f.value)}</span><span class="ana-track"><span class="ana-fill" style="width:${Math.max(1, Math.round((f.count / max) * 100))}%"></span></span><span class="ana-count">${f.count.toLocaleString()}</span></button>`,
+      )
+      .join("");
+    return `<section class="ana-card"><h3>${esc(title)}</h3>${rows}</section>`;
+  };
+  const histCard = (title, dim, order) => {
+    let entries = [...(facets[dim] || [])];
+    if (!entries.length) return "";
+    if (order) {
+      const rank = (v) => {
+        const i = order.indexOf(v);
+        return i === -1 ? order.length : i;
+      };
+      entries.sort((a, b) => rank(a.value) - rank(b.value));
+    }
+    const max = Math.max(...entries.map((f) => f.count), 1);
+    const bars = entries
+      .map(
+        (f) =>
+          `<button type="button" class="ana-barwrap facet-chip" data-dim="${esc(dim)}" data-value="${esc(f.value)}" title="${esc(f.value)} · ${f.count.toLocaleString()}"><span class="ana-bar" style="height:${Math.max(2, Math.round((f.count / max) * 118))}px"></span><span class="ana-barlabel">${esc(f.value)}</span></button>`,
+      )
+      .join("");
+    return `<section class="ana-card"><h3>${esc(title)}</h3><div class="ana-hist">${bars}</div></section>`;
+  };
+  const sizeOrder = ["Under 10 MB", "10–100 MB", "100 MB–1 GB", "1–4 GB", "4–10 GB", "10 GB+", "Unknown"];
+  const durOrder = ["Under 1 min", "1–3 min", "3–5 min", "5–10 min", "10–30 min", "30–60 min", "1–2 h", "2 h+", "Unknown"];
+  const brOrder = ["Under 128 kbps", "128–256 kbps", "256–320 kbps", "320 kbps–1 Mbps", "1–2.5 Mbps", "2.5–5 Mbps", "5–10 Mbps", "10–20 Mbps", "20 Mbps+", "Unknown"];
+  const qualityOrder = [...(facets.quality_score || [])]
+    .map((f) => f.value)
+    .sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
+  const videoDim = libraryKind === "video" ? "video_codec" : "codec";
   const metricOpts = (sel) =>
     PLOT_METRICS.map(
       ([v, l]) => `<option value="${v}" ${v === sel ? "selected" : ""}>${l}</option>`,
     ).join("");
   showModal(
     "Media Analyser",
-    `<p class="muted">${d.total} files in this library. Click any value to list
-     its files. Audio/subtitle languages and true bitrates come from ffprobe —
-     use Probe to fill them in (cached on each file afterwards).</p>
-   <div class="analyser-grid">
-     <div>${facets || '<p class="muted">No files analyzed yet — run a scan first.</p>'}</div>
-     <div>
-       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
-         <label>X <select id="plotX">${metricOpts("duration_sec")}</select></label>
-         <label>Y <select id="plotY">${metricOpts("file_size")}</select></label>
-         <span class="muted" id="plotInfo"></span>
+    `<p class="muted">${d.total} files · click any bar or value to list its files.
+     Audio/subtitle languages and true bitrates come from ffprobe — use Probe to fill them in.</p>
+   <div class="analyser-tiles">${tiles}</div>
+   <div class="analyser-dash">
+     ${histCard("File size", "file_size_group", sizeOrder)}
+     ${barCard(libraryKind === "video" ? "Video codecs" : "Codec", videoDim)}
+     ${histCard("Quality score", "quality_score", qualityOrder)}
+     <section class="ana-card">
+       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+         <select id="plotX" aria-label="Plot X axis">${metricOpts("duration_sec")}</select>
+         <span class="muted">⇄</span>
+         <select id="plotY" aria-label="Plot Y axis">${metricOpts("file_size")}</select>
        </div>
        <canvas id="analyserPlot" width="900" height="360"></canvas>
-       <div id="analyserFiles" class="analyser-files"><p class="muted">Select a facet value to list its files.</p></div>
-     </div>
+       <p class="muted" id="plotInfo" style="font-size:11px;margin:6px 0 0"></p>
+     </section>
+     ${barCard("Resolutions", "resolution")}
+     ${histCard("Bitrate", "bitrate_group", brOrder)}
+     ${barCard("Containers", "container")}
+     ${barCard("Audio codecs", "audio_codec")}
+     ${barCard("Audio languages", "audio_language")}
+     ${barCard("Subtitle languages", "subtitle_language")}
+     ${barCard("Duration", "duration_group")}
    </div>
+   <div id="analyserFiles" class="analyser-files"><p class="muted">Select a bar or value to list its files.</p></div>
    <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
      <button class="btn sm" id="probeBtn">Probe library with ffprobe…</button>
      <button class="btn sm ghost" onclick="closeModal()">Close</button>
@@ -2467,6 +2578,21 @@ function renderErrors(s) {
       .join("");
   } else err.style.display = "none";
 }
+function updateServiceOptions(names) {
+  const sel = $("serviceFilter");
+  if (!sel) return;
+  let cur = sel.value;
+  if (!cur || cur === "All services") {
+    const urlSvc = new URLSearchParams(location.search).get("service");
+    if (urlSvc) cur = urlSvc;
+  }
+  const merged = [...new Set([...(knownServices || []), ...(names || [])])].sort();
+  knownServices = merged;
+  const opts = ["All services", ...merged];
+  if (cur && cur !== "All services" && !merged.includes(cur)) opts.push(cur);
+  sel.innerHTML = opts.map((o) => `<option>${esc(o)}</option>`).join("");
+  sel.value = cur && opts.includes(cur) ? cur : "All services";
+}
 function applyState(s) {
   lastState = s;
   const pct = s.total
@@ -2485,15 +2611,7 @@ function applyState(s) {
     $("pauseBtn").style.display = "none";
     loadResults();
   }
-  if (s.services) {
-    knownServices = s.services;
-    const cur = $("serviceFilter").value;
-    $("serviceFilter").innerHTML =
-      "<option>All services</option>" +
-      s.services.map((x) => `<option>${esc(x)}</option>`).join("");
-    if ([...$("serviceFilter").options].some((o) => o.value === cur))
-      $("serviceFilter").value = cur;
-  }
+  if (s.services?.length) updateServiceOptions(s.services);
   refreshStepper(s);
   updateScanPanel(s);
 }
@@ -2567,7 +2685,8 @@ function connectEvents() {
           s.scanning !== lastState.scanning ||
           s.current !== lastState.current ||
           s.stage !== lastState.stage ||
-          s.message !== lastState.message)
+          s.message !== lastState.message ||
+          (s.services || []).join() !== (lastState.services || []).join())
       )
         applyState(s);
     } catch (_) {}
@@ -2876,6 +2995,48 @@ $("importKeysFile").onchange = async (e) => {
     if (msg) msg.textContent = text;
     toast(text);
     await loadConfig();
+  } catch (err) {
+    if (msg) msg.textContent = "Import failed: " + err.message;
+    toast("Import failed: " + err.message);
+  }
+  e.target.value = "";
+};
+$("exportResultsBtn").onclick = async () => {
+  try {
+    const resp = await fetch("/api/results/export", {
+      headers: { "X-Requested-With": "fetch" },
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    const blob = await resp.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "streamcheck-results.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+    const msg = $("resultsMsg");
+    if (msg) msg.textContent = "Scan results exported (all libraries).";
+  } catch (e) {
+    toast("Export failed: " + e.message);
+  }
+};
+$("importResultsBtn").onclick = () => $("importResultsFile").click();
+$("importResultsFile").onchange = async (e) => {
+  const file = e.target.files && e.target.files[0];
+  const msg = $("resultsMsg");
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    const r = await api("/api/results/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+    const parts = Object.entries(r.counts || {}).map(([k, v]) => `${k}: ${v}`);
+    const text = `Imported scan results (${parts.join(", ") || "none"}).`;
+    if (msg) msg.textContent = text;
+    toast(text);
+    loadResults();
+    refreshRail();
   } catch (err) {
     if (msg) msg.textContent = "Import failed: " + err.message;
     toast("Import failed: " + err.message);

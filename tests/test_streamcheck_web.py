@@ -1216,6 +1216,90 @@ class WebApiTests(unittest.TestCase):
             web.engine.cancel_event.clear()
             web.PAUSE_EVENT.set()
 
+    def test_62_service_filter_population(self):
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [
+            {"filepath": r"C:\m\a.mp3", "title": "A", "matched": "A",
+             "type": "Music", "streaming_names": ["Spotify"],
+             "provider_names": ["Spotify", "Deezer"], "rent_buy_names": [],
+             "music_providers": [{"name": "YouTube Music", "status": "found"}],
+             "file_size": 10},
+            {"filepath": r"C:\m\b.mp3", "title": "B", "matched": "B",
+             "type": "Music", "streaming_names": ["Apple Music"],
+             "provider_names": ["Apple Music"], "rent_buy_names": [],
+             "file_size": 10},
+        ]
+        old_kind = web.STATE.get("library_kind")
+        web.STATE["library_kind"] = "music"
+        try:
+            web._EXTRAS_CACHE.update(at=0.0, data={})
+            services = web._status_extras()["services"]
+            for expected in ("Spotify", "Deezer", "YouTube Music", "Apple Music"):
+                self.assertIn(expected, services)
+            r = self.client.get("/api/status").get_json()
+            self.assertIn("Spotify", r["services"])
+            # Backend service filter actually filters rows.
+            rows = self.client.get(
+                "/api/results?library=music&service=Spotify").get_json()
+            self.assertEqual(len(rows), 1)
+        finally:
+            web.MUSIC_ROWS = old_rows
+            web.STATE["library_kind"] = old_kind
+
+    def test_63_delete_file_flow(self):
+        target = os.path.join(BASE, "delete_me.mp3")
+        with open(target, "wb") as fh:
+            fh.write(b"x" * 123)
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{"filepath": target, "title": "Del",
+                           "matched": "Del", "type": "Music",
+                           "file_size": 123, "codec": "MP3"}]
+        try:
+            r = self.client.post("/api/delete", json={"paths": [target]})
+            data = r.get_json()
+            self.assertTrue(data["dry_run"])
+            self.assertEqual(data["count"], 1)
+            self.assertTrue(os.path.exists(target))
+            r = self.client.post("/api/delete", json={
+                "paths": [target], "confirm": True})
+            data = r.get_json()
+            self.assertEqual(data["count"], 1)
+            self.assertFalse(os.path.exists(target))
+            self.assertEqual(web.MUSIC_ROWS, [])
+            r = self.client.get("/api/results?library=music").get_json()
+            self.assertEqual(r, [])
+        finally:
+            web.MUSIC_ROWS = old_rows
+
+    def test_64_results_export_import(self):
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{"filepath": r"C:\m\a.mp3", "title": "A",
+                           "matched": "A", "type": "Music",
+                           "file_size": 10, "codec": "MP3"}]
+        try:
+            # Header required, like credentials export.
+            self.assertEqual(self.client.get("/api/results/export").status_code, 403)
+            r = self.client.get("/api/results/export",
+                                headers={"X-Requested-With": "fetch"})
+            self.assertEqual(r.status_code, 200)
+            payload = r.get_json()
+            self.assertEqual(len(payload["libraries"]["music"]), 1)
+            # Import replaces the library with the payload's rows.
+            payload["libraries"]["music"] = [
+                {"filepath": r"C:\m\imported.mp3", "title": "Imp",
+                 "matched": "Imp", "type": "Music", "file_size": 5}]
+            payload["libraries"]["video"] = []
+            r = self.client.post("/api/results/import", json=payload)
+            self.assertTrue(r.get_json()["ok"])
+            self.assertEqual(r.get_json()["counts"]["music"], 1)
+            rows = self.client.get("/api/results?library=music").get_json()
+            self.assertEqual(rows[0]["filepath"], r"C:\m\imported.mp3")
+            # Bad payloads are rejected.
+            r = self.client.post("/api/results/import", json={"nope": 1})
+            self.assertEqual(r.status_code, 400)
+        finally:
+            web.MUSIC_ROWS = old_rows
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

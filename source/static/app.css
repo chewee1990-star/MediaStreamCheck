@@ -1357,6 +1357,139 @@ video.player {
   border-bottom: 1px solid var(--border);
   vertical-align: top;
 }
+/* MediaLyze-style analyser dashboard (v3.1) */
+.analyser-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.ana-tile {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+.ana-tile-v {
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.ana-tile-l {
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.analyser-dash {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 1150px) {
+  .analyser-dash {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 760px) {
+  .analyser-dash {
+    grid-template-columns: 1fr;
+  }
+}
+.ana-card {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  min-width: 0;
+}
+.ana-card h3 {
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+.ana-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  background: none;
+  border: 0;
+  color: var(--text);
+  padding: 3px 4px;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  border-radius: 6px;
+}
+.ana-row:hover {
+  background: var(--surface);
+}
+button.ana-row.facet-chip.active,
+button.ana-barwrap.facet-chip.active {
+  background: var(--surface);
+  outline: 1px solid var(--primary);
+  color: var(--text);
+}
+.ana-label {
+  flex: 0 0 38%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.ana-track {
+  flex: 1;
+  height: 8px;
+  background: var(--border);
+  border-radius: 99px;
+  overflow: hidden;
+}
+.ana-fill {
+  display: block;
+  height: 100%;
+  background: var(--primary);
+}
+.ana-count {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 44px;
+  text-align: right;
+}
+.ana-hist {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  height: 138px;
+}
+.ana-barwrap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  height: 100%;
+  background: none;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 9px;
+  min-width: 0;
+  padding: 0;
+}
+.ana-bar {
+  width: 100%;
+  background: var(--primary);
+  border-radius: 4px 4px 0 0;
+  min-height: 2px;
+}
+.ana-barlabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
 .verdict {
   border: 1px solid var(--border);
   border-radius: 12px;

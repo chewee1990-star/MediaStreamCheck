@@ -439,6 +439,21 @@
               >
                 Continue to Review Matches →
               </button>
+              <div style="display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap">
+                <button class="btn sm" id="exportResultsBtn" type="button">
+                  Export scan results…
+                </button>
+                <button class="btn sm" id="importResultsBtn" type="button">
+                  Import scan results…
+                </button>
+                <input
+                  id="importResultsFile"
+                  type="file"
+                  accept="application/json,.json"
+                  style="display: none"
+                />
+              </div>
+              <p class="muted" id="resultsMsg" style="font-size: 11px"></p>
             </div>
             </div>
         </aside>
@@ -529,7 +544,7 @@
                 ><span class="rail-label">Shortcuts</span>
               </button>
               <span class="muted rail-label" id="appVersion"
-                >StreamCheck v3.0.3</span
+                >StreamCheck v3.1.0</span
               >
             </div>
           </nav>
@@ -591,7 +606,9 @@
               ><button class="btn sm" id="bulkRecheckBtn" type="button">
                 Re-check</button
               ><button class="btn sm danger" id="bulkQuarantineBtn" type="button">
-                Quarantine
+                Quarantine</button
+              ><button class="btn sm danger" id="bulkDeleteBtn" type="button">
+                Delete
               </button>
             </div>
             <div class="progress"><div id="progressBar"></div></div>

@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "3.0.3"
+APP_VERSION = "3.1.0"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -454,6 +454,8 @@ def _status_extras():
         return _EXTRAS_CACHE["data"]
     data = {
         "version": APP_VERSION,
+        "services": all_services(
+            rows_for_kind(STATE.get("library_kind") or "video")),
         "review_counts": {
             kind: sum(1 for r in rows_for_kind(kind) if r.get("needs_review"))
             for kind in LIBRARY_KINDS
@@ -3133,7 +3135,14 @@ def all_services(rows=None):
     names = set()
     for row in (rows if rows is not None else engine.all_results):
         names.update(row.get("provider_names", []))
-    return sorted(names)
+        names.update(row.get("streaming_names", []))
+        names.update(row.get("rent_buy_names", []))
+        for key in ("music_providers", "audio_providers",
+                    "comic_providers", "providers_list"):
+            for hit in row.get(key) or []:
+                if isinstance(hit, dict) and hit.get("name"):
+                    names.add(hit["name"])
+    return sorted(n for n in names if n)
 
 
 def grouped_data(kind, cfg=None):
@@ -3606,6 +3615,73 @@ def import_credentials():
     save_config(settings.to_dict())
     TMDB_LIMITER.configure(settings.requests_per_minute)
     return jsonify({"ok": True, "imported": applied, "skipped_env": skipped_env})
+
+
+@app.route("/api/results/export")
+def export_scan_results():
+    """Full scan-results backup (all libraries, enriched) as JSON."""
+    if request.headers.get("X-Requested-With") != "fetch":
+        return jsonify({"ok": False,
+                        "message": "Use Export results in the app."}), 403
+    cfg = apply_env_secrets(load_config())
+    libraries = {}
+    for kind in LIBRARY_KINDS:
+        libraries[kind] = enrich_rows(list(rows_for_kind(kind)), kind, cfg)
+    decisions = {kind: DB.load_decisions(kind) for kind in LIBRARY_KINDS}
+    payload = {"app": "StreamCheck", "version": APP_VERSION,
+               "exported_at": datetime.now().isoformat(timespec="seconds"),
+               "libraries": libraries, "decisions": decisions}
+    return Response(
+        json.dumps(payload, ensure_ascii=False), mimetype="application/json",
+        headers={"Content-Disposition": "attachment; filename=streamcheck-results.json",
+                 "Cache-Control": "no-store"})
+
+
+@app.route("/api/results/import", methods=["POST"])
+def import_scan_results():
+    """Restore scan results previously exported (replaces per-kind rows)."""
+    data = request.get_json(silent=True) or {}
+    libraries = data.get("libraries")
+    if not isinstance(libraries, dict):
+        # Accept a single-library payload: {"kind": "music", "rows": [...]}
+        if isinstance(data.get("rows"), list) and data.get("kind") in LIBRARY_KINDS:
+            libraries = {data["kind"]: data["rows"]}
+        else:
+            return jsonify({"ok": False,
+                            "message": "Expected a scan-results export file."}), 400
+    counts = {}
+    for kind in LIBRARY_KINDS:
+        if kind not in libraries:
+            continue
+        raw_rows = libraries.get(kind)
+        if not isinstance(raw_rows, list):
+            continue
+        rows = []
+        for row in raw_rows[:100000]:
+            if isinstance(row, dict) and str(row.get("filepath") or "").strip():
+                clean = dict(row)
+                clean["filepath"] = str(clean["filepath"])
+                rows.append(clean)
+        set_rows_for_kind(kind, rows)
+        cache = cache_for_kind(kind)
+        cache.clear()
+        for row in rows:
+            cache[row["filepath"]] = {"row": row}
+        if kind == "video":
+            _save_video_cache()
+        else:
+            _save_library_cache(kind)
+        counts[kind] = len(rows)
+    decisions = data.get("decisions")
+    if isinstance(decisions, dict):
+        for kind in LIBRARY_KINDS:
+            entries = decisions.get(kind)
+            if isinstance(entries, dict):
+                for key, decision in entries.items():
+                    if isinstance(decision, dict):
+                        DB.put_decision(kind, str(key), decision)
+    publish_state()
+    return jsonify({"ok": True, "counts": counts})
 
 
 @app.route("/api/install/ytmusicapi", methods=["POST"])
@@ -4297,6 +4373,56 @@ def _path_size(path):
         return os.path.getsize(path)
     except OSError:
         return 0
+
+
+@app.route("/api/delete", methods=["POST"])
+def delete_files():
+    """Permanently delete scanned files. Dry-run (default) only reports what
+    would be deleted; confirmation requires {confirm: true}."""
+    data = request.get_json(silent=True) or {}
+    paths = data.get("paths", [])
+    dry_run = not bool(data.get("confirm"))
+    items = []
+    for path in paths:
+        kind, row = _find_row_any(path)
+        if row is None:
+            continue
+        items.append({"path": path, "kind": kind,
+                      "bytes": int(row.get("file_size") or 0)})
+    total_bytes = sum(i["bytes"] for i in items)
+    if dry_run:
+        return jsonify({"ok": True, "dry_run": True, "count": len(items),
+                        "bytes": total_bytes,
+                        "items": [{"path": i["path"], "bytes": i["bytes"]}
+                                  for i in items]})
+    deleted, failed = 0, 0
+    for item in items:
+        path, kind = item["path"], item["kind"]
+        _k, row = _find_row_any(path)
+        if row is None or not os.path.isfile(path):
+            failed += 1
+            continue
+        try:
+            os.remove(path)
+        except OSError as exc:
+            add_error(f"Delete failed for {os.path.basename(path)}: {exc}")
+            failed += 1
+            continue
+        deleted += 1
+        item["bytes"] = item["bytes"]
+        try:
+            DB.delete_item(kind, path)
+            DB.delete_decision(kind, decision_key(row))
+        except Exception:
+            pass
+        cache_for_kind(kind).pop(path, None)
+        rows = rows_for_kind(kind)
+        if row in rows:
+            rows.remove(row)
+    if deleted:
+        publish_state()
+    return jsonify({"ok": True, "dry_run": False, "count": deleted,
+                    "failed": failed, "bytes": total_bytes})
 
 
 @app.route("/api/quarantine", methods=["POST"])
