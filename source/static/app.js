@@ -7,6 +7,7 @@ let config = {},
   selected = new Set();
 let themeMode = "Dark",
   knownServices = [],
+  knownCodecs = [],
   page = 0,
   totalRows = 0,
   lastState = null,
@@ -278,6 +279,7 @@ function fmtBytes(n) {
 }
 function showStep(n) {
   document.body.dataset.step = String(n);
+  document.body.classList.remove("utility-open");
   for (const [i, id] of [
     [1, "stepBtn1"],
     [2, "stepBtn2"],
@@ -725,6 +727,8 @@ async function loadResults(reset = true) {
   p.set("library", libraryKind);
   p.set("type", $("typeFilter").value);
   p.set("service", $("serviceFilter").value);
+  const codecSel = $("codecFilter")?.value;
+  if (codecSel && codecSel !== "All codecs") p.set("codec", codecSel);
   if (filters.streaming) p.set("streaming", "1");
   if (filters.review) p.set("review", "1");
   if (filters.duplicates) p.set("duplicates", "1");
@@ -758,6 +762,7 @@ async function loadResults(reset = true) {
       ...(r.provider_names || []),
     ]),
   );
+  updateCodecOptions(rows.map((r) => r.codec));
   if (reset) selected.clear();
   cursor = displayRowsFor(rows).length ? Math.min(Math.max(cursor, 0), displayRowsFor(rows).length - 1) : -1;
   renderQueue();
@@ -775,6 +780,8 @@ function syncUrl() {
     if (t && t !== "All") p.set("type", t);
     const sv = $("serviceFilter")?.value;
     if (sv && sv !== "All services") p.set("service", sv);
+    const cv = $("codecFilter")?.value;
+    if (cv && cv !== "All codecs") p.set("codec", cv);
     const q = $("search")?.value.trim();
     if (q) p.set("q", q);
     for (const [k, v] of Object.entries(filters)) if (v) p.set(k, "1");
@@ -1972,6 +1979,17 @@ function showModal(title, html) {
 function closeModal() {
   $("overlay").style.display = "none";
 }
+function showUtility(title, html) {
+  const view = $("utilityView");
+  if (!view) return showModal(title, html);
+  $("utilityTitle").textContent = title;
+  $("utilityContent").innerHTML = html;
+  document.body.classList.add("utility-open");
+  view.scrollTop = 0;
+}
+function closeUtility() {
+  document.body.classList.remove("utility-open");
+}
 $("overlay").onclick = (e) => {
   if (e.target === $("overlay")) closeModal();
 };
@@ -2008,7 +2026,7 @@ async function showShows() {
         "Platforms",
       ],
     }[libraryKind];
-    showModal(
+    showUtility(
       titles[0],
       d.length
         ? `<table><thead><tr><th>${titles[1]}</th><th>${titles[2]}</th><th>${titles[3]}</th><th>${titles[4]}</th><th>${titles[5]}</th><th>${titles[6]}</th><th></th></tr></thead><tbody>` +
@@ -2024,7 +2042,7 @@ async function showShows() {
     return;
   }
   const d = await api("/api/shows");
-  showModal(
+  showUtility(
     "Shows",
     d.length
       ? `<table><thead><tr><th>Show</th><th>Type</th><th>Files</th><th>Seasons</th><th>Episodes</th><th>Streaming</th><th>Providers</th><th></th></tr></thead><tbody>` +
@@ -2127,7 +2145,7 @@ async function showHealth() {
         .map((x) => `${x[0].padEnd(12)} ${x[1]}`)
         .join("\n") || "—"
     }</pre>`;
-  showModal(
+  showUtility(
     "Library health",
     `<div class="grid2">${stats.map((s) => `<div class="stat"><div class="big">${esc(s[1])}</div><div class="label">${esc(s[0])}</div></div>`).join("")}</div>${mix(d.res_label, d.res)}${mix(d.codec_label, d.codec)}${mix(d.cert_label, d.cert)}${mix("CONFIDENCE MIX", d.confidence)}<div style="margin-top:14px"><button class="btn sm" onclick="location.href='/api/db/export'">Download database backup</button></div>`,
   );
@@ -2164,12 +2182,12 @@ function fmtMetric(v, m) {
   return String(Math.round(v));
 }
 async function showAnalyser() {
-  showModal("Media Analyser", '<p class="muted">Loading analysis…</p>');
+  showUtility("Media Analyser", '<p class="muted">Loading analysis…</p>');
   let d;
   try {
     d = await api("/api/analysis?library=" + libraryKind);
   } catch (e) {
-    showModal("Media Analyser", `<p class="muted">Could not load: ${esc(e.message)}</p>`);
+    showUtility("Media Analyser", `<p class="muted">Could not load: ${esc(e.message)}</p>`);
     return;
   }
   const facets = d.facets || {};
@@ -2230,7 +2248,7 @@ async function showAnalyser() {
     PLOT_METRICS.map(
       ([v, l]) => `<option value="${v}" ${v === sel ? "selected" : ""}>${l}</option>`,
     ).join("");
-  showModal(
+  showUtility(
     "Media Analyser",
     `<p class="muted">${d.total} files · click any bar or value to list its files.
      Audio/subtitle languages and true bitrates come from ffprobe — use Probe to fill them in.</p>
@@ -2259,7 +2277,7 @@ async function showAnalyser() {
    <div id="analyserFiles" class="analyser-files"><p class="muted">Select a bar or value to list its files.</p></div>
    <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
      <button class="btn sm" id="probeBtn">Probe library with ffprobe…</button>
-     <button class="btn sm ghost" onclick="closeModal()">Close</button>
+     <button class="btn sm ghost" onclick="closeUtility()">Close</button>
    </div>`,
   );
   document.querySelectorAll(".facet-chip").forEach((chip) => {
@@ -2283,7 +2301,7 @@ async function showAnalyser() {
       }
     }
     if (best) {
-      closeModal();
+      closeUtility();
       drillToQueue("all", best.filepath);
     }
   };
@@ -2307,23 +2325,48 @@ async function loadAnalyserFiles(dim, value, chip) {
   const label =
     (ANALYSIS_DIMS.find(([k]) => k === dim) || [])[1] || dim;
   box.innerHTML =
-    `<p><b>${esc(label)}: ${esc(value)}</b> — ${d.total} file(s)</p>` +
+    `<p><b>${esc(label)}: ${esc(value)}</b> — ${d.total} file(s)</p>
+     <div id="analyserPlayer" hidden><audio id="analyserAudio" class="player" controls preload="metadata"></audio><p class="muted" id="analyserAudioLabel" style="font-size:11px"></p></div>` +
     (d.files.length
       ? `<table><thead><tr><th>Title</th><th>Size</th><th>Codec</th><th>Resolution</th><th>Duration</th><th>Bitrate</th><th>Quality</th><th></th></tr></thead><tbody>` +
         d.files
           .map(
             (f) =>
-              `<tr><td>${esc(f.title || "")}<div class="mono" style="font-size:10px;color:var(--muted);overflow-wrap:anywhere">${esc(f.filepath)}</div></td><td class="mono">${fmtBytes(f.file_size)}</td><td>${esc(f.codec || f.container || "—")}</td><td>${esc(f.resolution || "—")}</td><td class="mono">${fmtDuration(f.duration_sec)}</td><td class="mono">${f.bitrate_bps ? fmtMetric(f.bitrate_bps, "bitrate_bps") : "—"}</td><td class="mono">${f.quality_score}</td><td><button class="btn sm ghost" data-openfile="${esc(f.filepath)}">Review</button></td></tr>`,
+              `<tr><td>${esc(f.title || "")}<div class="mono" style="font-size:10px;color:var(--muted);overflow-wrap:anywhere">${esc(f.filepath)}</div></td><td class="mono">${fmtBytes(f.file_size)}</td><td>${esc(f.codec || f.container || "—")}</td><td>${esc(f.resolution || "—")}</td><td class="mono">${fmtDuration(f.duration_sec)}</td><td class="mono">${f.bitrate_bps ? fmtMetric(f.bitrate_bps, "bitrate_bps") : "—"}</td><td class="mono">${f.quality_score}</td><td style="white-space:nowrap"><button class="btn sm ghost" data-play="${esc(f.filepath)}" title="Play preview">▶ Play</button> <button class="btn sm ghost" data-openfile="${esc(f.filepath)}">Review</button></td></tr>`,
           )
           .join("") +
         `</tbody></table>${d.total > d.files.length ? `<p class="muted">Showing first ${d.files.length} of ${d.total}.</p>` : ""}`
       : '<p class="muted">No files.</p>');
   box.querySelectorAll("[data-openfile]").forEach((b) => {
     b.onclick = () => {
-      closeModal();
+      closeUtility();
       drillToQueue("all", b.dataset.openfile);
     };
   });
+  box.querySelectorAll("[data-play]").forEach((b) => {
+    b.onclick = () => playAnalyserFile(b.dataset.play, b);
+  });
+}
+function playAnalyserFile(path, btn) {
+  const wrap = $("analyserPlayer"),
+    audio = $("analyserAudio");
+  if (!wrap || !audio) return;
+  const ext = String(path).split(".").pop().toLowerCase();
+  const isVideo = ["mp4", "webm", "mov", "m4v", "mkv", "avi"].includes(ext);
+  if (isVideo) {
+    // Video previews open in the inspector (Review) — inline <audio> can't play them.
+    closeUtility();
+    drillToQueue("all", path);
+    return;
+  }
+  wrap.hidden = false;
+  audio.src = "/api/media?path=" + encodeURIComponent(path);
+  const lbl = $("analyserAudioLabel");
+  if (lbl) lbl.textContent = path;
+  audio.play().catch(() => {
+    if (lbl) lbl.textContent = path + " — preview failed to load";
+  });
+  btn?.scrollIntoView({ block: "nearest" });
 }
 async function drawAnalyserPlot() {
   const canvas = $("analyserPlot");
@@ -2577,6 +2620,31 @@ function renderErrors(s) {
       .map((e) => `<div>⚠ ${esc(e.time)} ${esc(e.message)}</div>`)
       .join("");
   } else err.style.display = "none";
+}
+function codecBase(v) {
+  return String(v || "")
+    .replace(/\s+\d+\s*kbps$/i, "")
+    .trim()
+    .toUpperCase();
+}
+function updateCodecOptions(names) {
+  const sel = $("codecFilter");
+  if (!sel) return;
+  let cur = sel.value;
+  if (!cur || cur === "All codecs") {
+    const urlCodec = new URLSearchParams(location.search).get("codec");
+    if (urlCodec) cur = urlCodec.toUpperCase();
+  }
+  const merged = [
+    ...new Set([...(knownCodecs || []), ...(names || []).map(codecBase)]),
+  ]
+    .filter(Boolean)
+    .sort();
+  knownCodecs = merged;
+  const opts = ["All codecs", ...merged];
+  if (cur && cur !== "All codecs" && !merged.includes(cur)) opts.push(cur);
+  sel.innerHTML = opts.map((o) => `<option>${esc(o)}</option>`).join("");
+  sel.value = cur && opts.includes(cur) ? cur : "All codecs";
 }
 function updateServiceOptions(names) {
   const sel = $("serviceFilter");
@@ -3050,7 +3118,7 @@ $("healthBtn").onclick = showHealth;
 $("analyserBtn").onclick = showAnalyser;
 $("errorsBtn").onclick = async () => {
   const d = await api("/api/errors");
-  showModal(
+  showUtility(
     "Persistent error log",
     d.lines.length
       ? `<pre>${esc(d.lines.join(""))}</pre><p class="muted">${esc(d.path)}</p>`
@@ -3128,6 +3196,7 @@ $("search").addEventListener("input", () => {
 });
 $("typeFilter").onchange = () => loadResults();
 $("serviceFilter").onchange = () => loadResults();
+$("codecFilter").onchange = () => loadResults();
 $("pageSize").onchange = () => loadResults();
 $("notifyDone").addEventListener("change", () => {
   if ($("notifyDone").checked && "Notification" in window)

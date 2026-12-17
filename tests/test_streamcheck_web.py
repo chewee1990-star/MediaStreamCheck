@@ -603,7 +603,7 @@ class WebApiTests(unittest.TestCase):
             "workers": 99, "theme": "Bogus", "library_kind": "bogus",
             "review_threshold": -5, "schedule_time": "25:99",
             "spotify_client_secret": "supersecret", "unknown_key": 1})
-        self.assertEqual(s.workers, 8)
+        self.assertEqual(s.workers, 16)
         self.assertEqual(s.theme, "Dark")
         self.assertEqual(s.library_kind, "video")
         self.assertEqual(s.review_threshold, 0)
@@ -1215,6 +1215,75 @@ class WebApiTests(unittest.TestCase):
             web.STATE.update(old_state)
             web.engine.cancel_event.clear()
             web.PAUSE_EVENT.set()
+
+    def test_65_scan_speed_defaults(self):
+        self.assertEqual(
+            web.Settings.from_dict({"requests_per_minute": 60}).requests_per_minute, 240)
+        self.assertEqual(web.Settings.from_dict({"workers": 99}).workers, 16)
+        self.assertFalse(web.Settings.from_dict({}).enrich_details)
+        # ffprobe tags are only consulted when cheap matching is weak.
+        old_search = web.ORIGINAL_SEARCH_CANDIDATES
+        old_probe = web.ffprobe_tags
+        calls = []
+        web.ffprobe_tags = lambda p: calls.append(p) or {"imdb": "tt0000001"}
+        web.CURRENT_CFG["cfg"] = {"use_tvmaze": False, "review_threshold": 70}
+        try:
+            web.ORIGINAL_SEARCH_CANDIDATES = lambda *a, **k: [
+                {"id": 1, "title": "Film", "year": "2020"}]
+            result = web.enhanced_search("", "Film", "movie", year="2020",
+                                         filepath="x.mkv")
+            self.assertIsNotNone(result)
+            self.assertEqual(calls, [])
+            web.ORIGINAL_SEARCH_CANDIDATES = lambda *a, **k: [
+                {"id": 2, "title": "Completely Different ZZZ", "year": "1999"}]
+            result = web.enhanced_search("", "Film", "movie", year="2020",
+                                         filepath="x.mkv")
+            self.assertEqual(len(calls), 1)
+        finally:
+            web.ORIGINAL_SEARCH_CANDIDATES = old_search
+            web.ffprobe_tags = old_probe
+            web.CURRENT_CFG["cfg"] = {}
+
+    def test_66_codec_filter_and_artist_sort(self):
+        old_rows = web.MUSIC_ROWS
+        base = {"type": "Music", "matched": "", "duration_sec": 100,
+                "file_size": 10, "needs_review": False, "on_streaming": True}
+        web.MUSIC_ROWS = [
+            dict(base, filepath=r"C:\m\1.mp3", title="One", matched="One",
+                 artist="Zebra", codec="MP3 192 kbps"),
+            dict(base, filepath=r"C:\m\2.flac", title="Two", matched="Two",
+                 artist="Alpha", codec="FLAC"),
+            dict(base, filepath=r"C:\m\3.mp3", title="Tre", matched="Tre",
+                 artist="Middle", codec="MP3 320 kbps"),
+        ]
+        try:
+            rows = self.client.get(
+                "/api/results?library=music&codec=FLAC").get_json()
+            self.assertEqual([r["title"] for r in rows], ["Two"])
+            rows = self.client.get(
+                "/api/results?library=music&codec=MP3").get_json()
+            self.assertEqual(len(rows), 2)
+            rows = self.client.get(
+                "/api/results?library=music&sort=artist&dir=1").get_json()
+            self.assertEqual([r["artist"] for r in rows],
+                             ["Alpha", "Middle", "Zebra"])
+        finally:
+            web.MUSIC_ROWS = old_rows
+
+    def test_67_frontend_v32_hooks(self):
+        js = open(os.path.join(ROOT, "source", "static", "app.js"),
+                  encoding="utf-8").read()
+        tpl = open(os.path.join(ROOT, "source", "templates", "index.html"),
+                   encoding="utf-8").read()
+        self.assertIn("utilityView", tpl)
+        self.assertIn("function showUtility", js)
+        self.assertIn("closeUtility", js)
+        self.assertIn('id="codecFilter"', tpl)
+        self.assertIn("updateCodecOptions", js)
+        self.assertIn('value="artist:1"', tpl)
+        self.assertIn("openDelete", js)
+        self.assertIn("analyserAudio", js)
+        self.assertIn("playAnalyserFile", js)
 
     def test_62_service_filter_population(self):
         old_rows = web.MUSIC_ROWS

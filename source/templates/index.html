@@ -294,7 +294,7 @@
                 />
               </div>
               <label class="check"
-                ><input type="checkbox" id="enrich" checked /> Enrich
+                ><input type="checkbox" id="enrich" /> Enrich
                 details</label
               >
               <label class="check"
@@ -339,7 +339,7 @@
                 ><input
                   id="reqPerMin"
                   type="number"
-                  value="60"
+                  value="240"
                   min="1"
                   max="600"
                 />
@@ -383,6 +383,9 @@
                   <option>6</option>
                   <option>7</option>
                   <option>8</option>
+                  <option>10</option>
+                  <option>12</option>
+                  <option>16</option>
                 </select>
               </div>
               <div class="row">
@@ -544,7 +547,7 @@
                 ><span class="rail-label">Shortcuts</span>
               </button>
               <span class="muted rail-label" id="appVersion"
-                >StreamCheck v3.1.0</span
+                >StreamCheck v3.2.0</span
               >
             </div>
           </nav>
@@ -563,6 +566,7 @@
             </div>
             <div class="queue-tools">
               <select id="sortSelect" aria-label="Sort queue">
+                <option value="artist:1">Artist A–Z</option>
                 <option value="matched:1">Title A–Z</option>
                 <option value="match_confidence:1">Lowest confidence</option>
                 <option value="file_size:-1">Largest size</option>
@@ -593,6 +597,13 @@
                 style="width: 150px"
               >
                 <option>All services</option>
+              </select>
+              <select
+                id="codecFilter"
+                aria-label="Filter by codec"
+                style="width: 130px"
+              >
+                <option>All codecs</option>
               </select>
             </div>
             <div id="bulkBar" class="bulkbar" hidden>
@@ -667,6 +678,14 @@
             </div>
             <div id="inspectorActions"></div>
           </aside>
+        </section><section id="utilityView" aria-label="Utility panel">
+          <div class="utility-head">
+            <button class="btn sm ghost" onclick="closeUtility()">
+              ← Back to Queue
+            </button>
+            <h2 id="utilityTitle"></h2>
+          </div>
+          <div id="utilityContent"></div>
         </section><section id="reportView" hidden><div id="reportContent" class="report-wrap"><p class="muted">Loading report…</p></div></section>
       </div>
       <footer class="statusbar">

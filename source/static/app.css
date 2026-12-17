@@ -1490,6 +1490,33 @@ button.ana-barwrap.facet-chip.active {
   white-space: nowrap;
   max-width: 100%;
 }
+/* Utility sections (full view replacing the queue, not a modal) */
+#utilityView {
+  display: none;
+}
+body[data-step="2"].utility-open #utilityView {
+  display: block;
+  overflow: auto;
+  min-height: 0;
+  padding: 18px;
+}
+body[data-step="2"].utility-open #workspaceView {
+  display: none;
+}
+.utility-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.utility-head h2 {
+  margin: 0;
+  font-size: 18px;
+}
+#analyserAudio {
+  width: 100%;
+  margin: 4px 0 10px;
+}
 .verdict {
   border: 1px solid var(--border);
   border-radius: 12px;

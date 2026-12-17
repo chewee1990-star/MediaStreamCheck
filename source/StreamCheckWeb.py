@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -127,17 +127,17 @@ app = Flask(__name__)
 class RateLimiter:
     """Token-bucket limiter shared by every worker thread."""
 
-    def __init__(self, per_minute=60):
+    def __init__(self, per_minute=240):
         self.lock = threading.Lock()
-        self.rate = max(1, int(per_minute or 60))
+        self.rate = max(1, int(per_minute or 240))
         self.tokens = float(self.rate)
         self.updated = time.monotonic()
 
     def configure(self, per_minute):
         try:
-            rate = max(1, int(per_minute or 60))
+            rate = max(1, int(per_minute or 240))
         except (TypeError, ValueError):
-            rate = 60
+            rate = 240
         with self.lock:
             self.rate = rate
             self.tokens = min(float(self.rate), self.tokens)
@@ -158,7 +158,7 @@ class RateLimiter:
             time.sleep(min(wait, 1.0))
 
 
-TMDB_LIMITER = RateLimiter(60)
+TMDB_LIMITER = RateLimiter(240)
 EXPLANATIONS = {}
 IMDB_INDEX = {}
 IMDB_LOCK = threading.Lock()
@@ -221,7 +221,7 @@ class Settings:
     workers: int = 4
     offline: bool = False
     exclude_keywords: str = core.DEFAULT_EXCLUSIONS
-    enrich_details: bool = True
+    enrich_details: bool = False
     theme: str = "Dark"
     use_tvmaze: bool = True
     use_anilist: bool = False
@@ -233,7 +233,7 @@ class Settings:
     use_anidb: bool = False
     opensubtitles_key: str = field(default="", repr=False)
     use_imdb_offline: bool = True
-    requests_per_minute: int = 60
+    requests_per_minute: int = 240
     library_kind: str = "video"
     spotify_client_id: str = field(default="", repr=False)
     spotify_client_secret: str = field(default="", repr=False)
@@ -269,9 +269,13 @@ class Settings:
             except (TypeError, ValueError):
                 return default
 
-        self.workers = clamp(self.workers, 4, 1, 8)
+        self.workers = clamp(self.workers, 4, 1, 16)
+        # Legacy default migration: configs saved at the old 60/min default
+        # move to 240/min (TMDb's comfortable allowance) unless changed.
+        if self.requests_per_minute == 60:
+            self.requests_per_minute = 240
         self.review_threshold = clamp(self.review_threshold, 70, 0, 100)
-        self.requests_per_minute = max(1, clamp(self.requests_per_minute, 60, 1, 3600))
+        self.requests_per_minute = max(1, clamp(self.requests_per_minute, 240, 1, 3600))
         if self.theme not in ("Dark", "Light", "Glass", "Industrial", "Blueprint", "System"):
             self.theme = "Dark"
         if self.library_kind not in LIBRARY_KINDS:
@@ -647,14 +651,17 @@ def ffprobe_tags(path):
 
 
 
-def hint_ids(path):
+def hint_ids(path, include_ffprobe=False):
+    """Local ID hints. ffprobe tag reads spawn a subprocess per file, so
+    they are opt-in: only used when cheap hints + search come up weak."""
     ids = {}
     hint = engine._read_nfo_hint(path)
     if hint and hint.get("tmdb_id"):
         ids["tmdb"] = str(hint["tmdb_id"])
     ids.update(engine.server_guids.get(path, {}))
-    for key, value in ffprobe_tags(path).items():
-        ids.setdefault(key, value)
+    if include_ffprobe:
+        for key, value in ffprobe_tags(path).items():
+            ids.setdefault(key, value)
     return ids
 
 
@@ -1124,6 +1131,21 @@ def enhanced_search(api_key, title, media_type, year=None, filepath=None):
         if anime and any(match_score(title, {"title": n}) >= 80
                          for n in anime["titles"]):
             agreement += 8
+
+    # 8b. Embedded ffprobe tags: only worth a subprocess per file when every
+    # cheaper source above came up weak (< review threshold).
+    if filepath and max((c.get("confidence", 0) for c in candidates),
+                        default=0) < int(cfg.get("review_threshold", 70)):
+        ff_hints = ffprobe_tags(filepath)
+        if ff_hints:
+            explanation["sources_tried"].append("ffprobe tags")
+        for external, value in ff_hints.items():
+            if external in hints:
+                continue
+            match = tmdb_find(api_key, media_type, external, value)
+            if match:
+                match["confidence"] = 100
+                return remember(match, f"ffprobe:{external}")
 
     if not candidates:
         with NEGATIVE_LOCK:
@@ -2723,7 +2745,7 @@ def scan_pipeline(adapter, cfg):
     CURRENT_CFG["cfg"] = cfg
     try:
         adapter.load_cache(cfg)
-        workers = _cfg_int(cfg, "workers", 4, 1, 8)
+        workers = _cfg_int(cfg, "workers", 4, 1, 16)
         if cfg.get("offline"):
             cached = adapter.cached_rows(cfg)
             if cached is not None:
@@ -3067,6 +3089,12 @@ def enrich_rows(rows, kind, cfg=None):
     return rows
 
 
+def _codec_base(value):
+    """Codec label without embedded bitrate ('MP3 192 kbps' -> 'MP3')."""
+    return re.sub(r"\s+\d+\s*kbps$", "", str(value or "").strip(),
+                  flags=re.IGNORECASE).strip().upper()
+
+
 def requested_kind():
     kind = (request.args.get("library") or "").lower()
     return kind if kind in LIBRARY_KINDS else "video"
@@ -3094,6 +3122,9 @@ def filtered_rows(kind=None):
         rows = [r for r in rows if r.get("type") == kind]
     if service != core.ALL_SERVICES:
         rows = [r for r in rows if service in r.get("provider_names", [])]
+    codec_q = (q.get("codec") or "").strip()
+    if codec_q and codec_q.lower() != "all":
+        rows = [r for r in rows if _codec_base(r.get("codec")) == codec_q.upper()]
     if streaming == "1":
         rows = [r for r in rows if r.get("on_streaming")]
     if streaming == "0":
@@ -4690,8 +4721,7 @@ def row_analysis_values(row, kind):
     path = str(row.get("filepath") or "")
     if "." in path:
         ext = path.rsplit(".", 1)[-1].upper()
-    codec = re.sub(r"\s+\d+\s*kbps$", "", str(row.get("codec") or "").strip(),
-                   flags=re.IGNORECASE).strip()
+    codec = _codec_base(row.get("codec"))
     score = media_quality_score(row, kind)
     audio_codecs = [str(x) for x in (row.get("audio_codecs") or []) if str(x).strip()]
     if not audio_codecs and kind in ("music", "audiobook") and codec:
@@ -5445,7 +5475,7 @@ def rematch():
 # Frontend is served from templates/index.html + static/app.css/app.js
 # (Flask's default template/static folders next to this file).
 # ---------------------------------------------------------------------------
-TMDB_LIMITER.configure(load_config().get("requests_per_minute", 60))
+TMDB_LIMITER.configure(load_config().get("requests_per_minute", 240))
 restore_cached_results()
 publish_state()   # give SSE clients an immediate snapshot on connect
 start_scheduler()

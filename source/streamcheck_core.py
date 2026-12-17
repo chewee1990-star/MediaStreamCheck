@@ -1114,7 +1114,9 @@ class Engine:
             providers_by_region = dict(entry.get("providers_by_region", {}))
             previous_row = entry.get("row", {})
             if match and match.get("id"):
-                if self.enrich_details:
+                # Cached matches already carry enriched fields from the scan
+                # that stored them; only fetch details when they are absent.
+                if self.enrich_details and "runtime" not in match:
                     details = self.get_title_details(
                         api_key, media_type, match["id"], region
                     )
