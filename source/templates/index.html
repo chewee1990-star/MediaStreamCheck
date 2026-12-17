@@ -12,7 +12,7 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}" />
   </head>
   <body data-step="2">
-    <a class="skip" href="#resultsView">Skip to results</a>
+    <a class="skip" href="#queueList">Skip to results</a>
     <div class="app">
       <header class="appbar">
         <div class="brand">
@@ -428,101 +428,215 @@
             </div>
             </div>
         </aside>
-        <section id="workspaceView"><main class="main">
-          <div class="toolbar">
-            <select
-              id="typeFilter"
-              aria-label="Filter by media type"
-              style="width: 100px"
-            >
-              <option>All</option>
-              <option>TV</option>
-              <option>Film</option>
-            </select>
-            <select
-              id="serviceFilter"
-              aria-label="Filter by streaming service"
-              style="width: 160px"
-            >
-              <option>All services</option>
-            </select>
-            <div class="chips" id="chips">
-              <button class="chip" data-f="streaming">Streaming</button>
-              <button class="chip" data-f="review">Needs review</button>
-              <button class="chip" data-f="duplicates">Duplicates</button>
+        <section id="workspaceView">
+          <nav id="leftRail" aria-label="Queues">
+            <div class="rail-group">
+              <h3>Decision outcomes</h3>
+              <button class="rail-item active" data-queue="all" type="button">
+                <span class="rail-icon" aria-hidden="true">▦</span
+                ><span class="rail-label">All Media</span
+                ><span class="rail-count" id="countAll"></span>
+              </button>
+              <button
+                class="rail-item"
+                data-queue="safe_to_delete"
+                type="button"
+              >
+                <span class="dot safe"></span
+                ><span class="rail-label">Safe to Delete</span
+                ><span class="rail-count" id="countSafe"></span
+                ><span class="rail-sub" id="bytesSafe"></span>
+              </button>
+              <button class="rail-item" data-queue="rent_or_buy" type="button">
+                <span class="dot rent"></span
+                ><span class="rail-label">Rent or Buy Only</span
+                ><span class="rail-count" id="countRent"></span>
+              </button>
+              <button class="rail-item" data-queue="keep_local" type="button">
+                <span class="dot keep">🔒</span
+                ><span class="rail-label">Keep Local</span
+                ><span class="rail-count" id="countKeep"></span>
+              </button>
             </div>
-            <button class="btn sm" id="tableBtn">Table</button
-            ><button class="btn sm" id="gridBtn">Grid</button>
-            <button class="btn sm" id="confirmBtn" style="display: none">
-              Confirm selected
-            </button>
-            <button class="btn sm" id="optimizeBtn">Optimize</button
-            ><button class="btn sm" id="showsBtn">Shows</button>
-            <button class="btn sm" id="healthBtn">Health</button
-            ><button class="btn sm" id="errorsBtn">Errors</button>
-            <select
-              id="exportFmt"
-              aria-label="Export format"
-              style="width: 90px"
-            >
-              <option value="csv">CSV</option>
-              <option value="json">JSON</option>
-              <option value="xlsx">XLSX</option>
-              <option value="m3u">M3U playlist</option>
-            </select>
-            <button class="btn sm" id="exportBtn">Export</button
-            ><button class="btn sm ghost" id="clearBtn">Clear</button>
-            <button class="btn sm" id="undoBtn" style="display: none">
-              ↩ Undo
-            </button>
-            <select
-              id="pageSize"
-              aria-label="Rows per page"
-              style="width: 80px"
-            >
-              <option value="all">All rows</option>
-              <option value="50">50/page</option>
-              <option value="100">100/page</option>
-              <option value="200">200/page</option>
-            </select>
-            <button
-              class="btn sm ghost"
-              id="prevPage"
-              aria-label="Previous page"
-            >
-              ‹ Prev</button
-            ><span id="pageInfo" class="muted" aria-live="polite"></span
-            ><button class="btn sm ghost" id="nextPage" aria-label="Next page">
-              Next ›
-            </button>
-          </div>
-          <div class="progress"><div id="progressBar"></div></div>
-          <div
+            <div class="rail-group">
+              <h3>Triage &amp; health</h3>
+              <button class="rail-item" data-queue="needs_review" type="button">
+                <span class="dot warn"></span
+                ><span class="rail-label">Needs Review</span
+                ><span class="rail-count" id="countReview"></span>
+              </button>
+              <button class="rail-item" data-queue="duplicates" type="button">
+                <span class="dot dup"></span
+                ><span class="rail-label">Duplicates</span
+                ><span class="rail-count" id="countDup"></span>
+              </button>
+              <button class="rail-item" data-queue="error" type="button">
+                <span class="dot error"></span
+                ><span class="rail-label">Errors</span
+                ><span class="rail-count" id="countErr"></span>
+              </button>
+            </div>
+            <div class="rail-group">
+              <h3>Utilities</h3>
+              <button class="rail-item" id="optimizeBtn" type="button">
+                <span class="rail-icon" aria-hidden="true">⚡</span
+                ><span class="rail-label">Optimize…</span>
+              </button>
+              <button class="rail-item" id="healthBtn" type="button">
+                <span class="rail-icon" aria-hidden="true">✚</span
+                ><span class="rail-label">Health</span>
+              </button>
+              <button class="rail-item" id="showsBtn" type="button">
+                <span class="rail-icon" aria-hidden="true">▶</span
+                ><span class="rail-label">Shows</span>
+              </button>
+              <button class="rail-item" id="errorsBtn" type="button">
+                <span class="rail-icon" aria-hidden="true">☰</span
+                ><span class="rail-label">Errors log</span>
+              </button>
+            </div>
+            <div class="rail-foot">
+              <label class="rail-label" for="regionRail">Region</label>
+              <select id="regionRail" class="chipbtn" aria-label="Region quick switcher">
+                <option value="GB">GB (UK)</option>
+                <option value="US">US</option>
+                <option value="CA">CA</option>
+                <option value="AU">AU</option>
+                <option value="IE">IE</option>
+                <option value="DE">DE</option>
+                <option value="FR">FR</option>
+              </select>
+              <button class="rail-item" id="railSettingsBtn" type="button">
+                <span class="rail-icon" aria-hidden="true">⚙</span
+                ><span class="rail-label">Settings</span>
+              </button>
+              <button class="rail-item" id="shortcutsBtn" type="button">
+                <span class="rail-icon" aria-hidden="true">?</span
+                ><span class="rail-label">Shortcuts</span>
+              </button>
+              <span class="muted rail-label" id="appVersion"
+                >StreamCheck v2.0.0</span
+              >
+            </div>
+          </nav>
+          <section id="queuePane">
+            <div class="queue-head">
+              <div class="queue-titlebox">
+                <h2 id="queueTitle">All Media</h2>
+                <div class="muted" id="queueSub">0 items</div>
+              </div>
+              <input
+                id="queueFilter"
+                type="search"
+                placeholder="Filter queue… (Ctrl+F)"
+                aria-label="Filter queue"
+              />
+            </div>
+            <div class="queue-tools">
+              <select id="sortSelect" aria-label="Sort queue">
+                <option value="matched:1">Title A–Z</option>
+                <option value="match_confidence:1">Lowest confidence</option>
+                <option value="file_size:-1">Largest size</option>
+                <option value="first_seen:-1">Recently added</option>
+                <option value="decision:1">Status</option>
+              </select>
+              <div class="density" role="group" aria-label="View density">
+                <button class="chip active" id="densityGrouped" type="button">
+                  Grouped</button
+                ><button class="chip" id="densityFlat" type="button">
+                  Flat</button
+                ><button class="chip" id="densityGrid" type="button">
+                  Grid
+                </button>
+              </div>
+              <select
+                id="typeFilter"
+                aria-label="Filter by media type"
+                style="width: 100px"
+              >
+                <option>All</option>
+                <option>TV</option>
+                <option>Film</option>
+              </select>
+              <select
+                id="serviceFilter"
+                aria-label="Filter by streaming service"
+                style="width: 150px"
+              >
+                <option>All services</option>
+              </select>
+            </div>
+            <div id="bulkBar" class="bulkbar" hidden>
+              <span id="bulkCount">0 selected</span>
+              <button class="btn sm" id="bulkConfirmBtn" type="button">
+                Confirm</button
+              ><button class="btn sm" id="bulkKeepBtn" type="button">
+                Keep Local</button
+              ><button class="btn sm" id="bulkExportBtn" type="button">
+                Export CSV</button
+              ><button class="btn sm" id="bulkRecheckBtn" type="button">
+                Re-check</button
+              ><button class="btn sm danger" id="bulkQuarantineBtn" type="button">
+                Quarantine
+              </button>
+            </div>
+            <div class="progress"><div id="progressBar"></div></div>
+            <div
             class="errorbar"
             id="errorBar"
             role="log"
             aria-live="polite"
           ></div>
-          <div class="results" id="resultsView">
-            <table id="resultsTable">
-              <thead id="resultsHead">
-                <tr>
-                  <th data-s="matched">Title</th>
-                  <th data-s="type">Type</th>
-                  <th data-s="providers">Streaming</th>
-                  <th data-s="resolution">Quality</th>
-                  <th data-s="change">Change</th>
-                  <th>File</th>
-                </tr>
-              </thead>
-              <tbody id="resultsBody"></tbody>
-            </table>
-            <div class="empty" id="empty">
-              No results yet — choose a folder and press <b>Scan Library</b>.
+            <div
+              id="queueList"
+              class="queue-list"
+              role="listbox"
+              aria-label="Queue items"
+            ></div>
+            <div class="results grid" id="gridView" style="display: none"></div>
+            <div class="empty" id="empty" style="display: none"></div>
+            <div class="queue-foot">
+              <select
+                id="pageSize"
+                aria-label="Rows per page"
+                style="width: 80px"
+              >
+                <option value="all">All rows</option>
+                <option value="50">50/page</option>
+                <option value="100">100/page</option>
+                <option value="200">200/page</option>
+              </select>
+              <button class="btn sm ghost" id="prevPage" aria-label="Previous page">
+                ‹ Prev</button
+              ><span id="pageInfo" class="muted" aria-live="polite"></span
+              ><button class="btn sm ghost" id="nextPage" aria-label="Next page">
+                Next ›
+              </button>
+              <span style="flex: 1"></span>
+              <select
+                id="exportFmt"
+                aria-label="Export format"
+                style="width: 120px"
+              >
+                <option value="csv">CSV</option>
+                <option value="json">JSON</option>
+                <option value="xlsx">XLSX</option>
+                <option value="m3u">M3U playlist</option>
+              </select>
+              <button class="btn sm" id="exportBtn">Export</button
+              ><button class="btn sm ghost" id="clearBtn">Clear</button
+              ><button class="btn sm" id="undoBtn" style="display: none">
+                ↩ Undo
+              </button>
             </div>
-          </div>
-          <div class="results grid" id="gridView" style="display: none"></div>
-        </main></section><section id="reportView" hidden><div id="reportContent" class="report-wrap"><p class="muted">Loading report…</p></div></section>
+          </section>
+          <aside id="inspectorPane">
+            <div id="inspectorBody">
+              <p class="muted">Select an item to inspect it.</p>
+            </div>
+            <div id="inspectorActions"></div>
+          </aside>
+        </section><section id="reportView" hidden><div id="reportContent" class="report-wrap"><p class="muted">Loading report…</p></div></section>
       </div>
       <footer class="statusbar">
         <span id="status" role="status" aria-live="polite">Ready</span

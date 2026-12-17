@@ -260,6 +260,7 @@ const LIBRARY_VIEWS = {
 };
 function renderHead() {
   const h = $("resultsHead");
+  if (!h) return;
   const heads = LIBRARY_VIEWS[libraryKind].columns;
   h.innerHTML =
     "<tr>" +
@@ -414,7 +415,9 @@ function applyLibraryKind(reload = true) {
   $("comicCard").style.display = k === "comic" ? "block" : "none";
   $("tmdbCard").style.display = k === "video" ? "block" : "none";
   $("optimizeBtn").style.display = k === "comic" ? "none" : "inline-block";
-  $("showsBtn").textContent = {
+  const showsLabel =
+    $("showsBtn").querySelector(".rail-label") || $("showsBtn");
+  showsLabel.textContent = {
     video: "Shows",
     music: "Albums",
     audiobook: "Authors",
@@ -707,6 +710,7 @@ async function loadResults(reset = true) {
   if (filters.streaming) p.set("streaming", "1");
   if (filters.review) p.set("review", "1");
   if (filters.duplicates) p.set("duplicates", "1");
+  if (queue !== "all") p.set("queue", queue);
   if (sortKey) {
     p.set("sort", sortKey);
     p.set("dir", String(sortDir));
@@ -729,10 +733,12 @@ async function loadResults(reset = true) {
     if ($("pageInfo")) $("pageInfo").textContent = "";
     $("counts").textContent = `${rows.length} shown`;
   }
-  renderTable();
-  renderGrid();
-  $("confirmBtn").style.display = filters.review ? "inline-block" : "none";
-  selected.clear();
+  if (reset) selected.clear();
+  cursor = displayRowsFor(rows).length ? Math.min(Math.max(cursor, 0), displayRowsFor(rows).length - 1) : -1;
+  renderQueue();
+  if (cursor >= 0) selectRow(cursor, { keepScroll: true });
+  else renderInspector(null);
+  refreshRail();
   syncUrl();
 }
 function syncUrl() {
@@ -748,6 +754,8 @@ function syncUrl() {
     if (q) p.set("q", q);
     for (const [k, v] of Object.entries(filters)) if (v) p.set(k, "1");
     if (view !== "table") p.set("view", view);
+    if (queue !== "all") p.set("queue", queue);
+    if (density === "flat") p.set("density", "flat");
     const ps = $("pageSize")?.value;
     if (ps && ps !== "all") {
       p.set("size", ps);
@@ -760,44 +768,393 @@ function syncUrl() {
   } catch (_) {}
 }
 
-function renderTable() {
-  const b = $("resultsBody");
-  let sorted = [...rows];
-  const v = LIBRARY_VIEWS[libraryKind];
-  b.innerHTML = sorted
-    .map((r) => {
-      const ctx = {
-        names: providerPills(r),
-        flags:
-          (r.needs_review
-            ? '<span class="pill review">needs review</span>'
-            : "") + (r.duplicate ? '<span class="pill">duplicate</span>' : ""),
-        chk: filters.review
-          ? `<input type="checkbox" data-pick="${esc(r.filepath)}" ${selected.has(r.filepath) ? "checked" : ""}>`
-          : "",
-      };
-      const idx = rows.indexOf(r);
-      const attrs = `tabindex="0" aria-label="Details for ${esc(r.matched || r.title)}" onclick="detail(${idx})" ondblclick="openRow(${idx})" onkeydown="if(event.key==='Enter')detail(${idx})"`;
-      return `<tr ${attrs}>${v.cells(r, ctx).join("")}</tr>`;
-    })
-    .join("");
-  $("empty").style.display = rows.length ? "none" : "block";
-  $("empty").innerHTML = rows.length ? "" : v.empty;
-  b.querySelectorAll("[data-pick]").forEach(
-    (c) =>
-      (c.onclick = (e) => {
-        e.stopPropagation();
-        const p = c.dataset.pick;
-        c.checked ? selected.add(p) : selected.delete(p);
-      }),
+// --- Three-pane workspace (redesign Phase 3) ---
+let queue = "all",
+  density = "grouped",
+  cursor = -1,
+  displayRows = [],
+  queueFilterText = "",
+  inspectorRow = null,
+  inspectorCandidates = [],
+  inspectorSelCand = null,
+  inspGen = 0,
+  undoPaths = [],
+  undoActionId = null;
+const candCache = new Map();
+const QUEUE_LABELS = {
+  all: "All Media",
+  safe_to_delete: "Safe to Delete",
+  rent_or_buy: "Rent or Buy Only",
+  keep_local: "Keep Local",
+  needs_review: "Needs Review",
+  duplicates: "Duplicates",
+  error: "Errors",
+};
+function middlTruncate(s, n = 36) {
+  s = String(s || "");
+  if (s.length <= n) return s;
+  const head = Math.ceil(n * 0.4),
+    tail = n - head - 1;
+  return s.slice(0, head) + "…" + s.slice(-tail);
+}
+function rowParent(r) {
+  if (libraryKind === "music") return r.album || "";
+  if (libraryKind === "audiobook") return r.series || r.author || "";
+  if (libraryKind === "comic") return r.series || "";
+  return "";
+}
+function rowMeta(r) {
+  if (libraryKind === "music")
+    return `${fmtDuration(r.duration_sec)} · ${esc(r.codec || "")}`;
+  if (libraryKind === "audiobook")
+    return `${fmtDuration(r.duration_sec)} · ${esc(r.chapters || 0)} chapters`;
+  if (libraryKind === "comic")
+    return `${esc(r.page_count || 0)} pages · ${esc(r.codec || "")}`;
+  return `${esc(r.resolution || "—")} · ${esc(r.codec || "")}`;
+}
+function dotClass(r) {
+  return (
+    {
+      safe_to_delete: "safe",
+      rent_or_buy: "rent",
+      keep_local: "keep",
+      needs_review: "warn",
+      error: "error",
+    }[r.decision || "keep_local"] || "keep"
   );
 }
+function dotLabel(r) {
+  return (
+    {
+      safe_to_delete: "Safe to Delete",
+      rent_or_buy: "Rent or Buy Only",
+      keep_local: "Keep Local",
+      needs_review: "Needs Review",
+      error: "Error",
+    }[r.decision || "keep_local"] || "Keep Local"
+  );
+}
+function displayRowsFor(list) {
+  let out = [...list];
+  if (queueFilterText) {
+    const q = queueFilterText.toLowerCase();
+    out = out.filter((r) =>
+      `${r.matched || ""} ${r.title || ""} ${r.artist || ""} ${r.author || ""} ${r.series || ""} ${r.album || ""} ${r.filepath || ""}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }
+  return out;
+}
+function queueRowHtml(r, idx) {
+  const art = proxyArt(LIBRARY_VIEWS[libraryKind].artwork(r));
+  const parent = rowParent(r);
+  return `<div class="qrow ${idx === cursor ? "sel" : ""}" role="option" aria-selected="${idx === cursor}" tabindex="0" data-idx="${idx}" onclick="selectRow(${idx})" ondblclick="openRow(${idx})">
+  <input type="checkbox" class="qcheck" data-pick="${esc(r.filepath)}" ${selected.has(r.filepath) ? "checked" : ""} aria-label="Select ${esc(r.matched || r.title)}">
+  ${art ? `<img class="qthumb" loading="lazy" src="${esc(art)}" alt="">` : '<div class="qthumb placeholder">◈</div>'}
+  <div class="qmain">
+    <div class="qtitle">${esc(r.matched || r.title)}${r.user_locked ? ' <span title="Locked Keep Local">🔒</span>' : ""}</div>
+    <div class="qmeta mono">${esc(r.year || "")} · ${fmtBytes(r.file_size)} · ${rowMeta(r)}${r.stale ? ' · <span class="pill review">stale</span>' : ""}</div>
+    <div class="qpath mono" title="${esc(r.filepath)}">${esc(middlTruncate(r.filepath))}</div>
+    ${parent ? `<div class="qparent">${esc(parent)}</div>` : ""}
+  </div>
+  <span class="dot ${dotClass(r)}" title="${esc(dotLabel(r))}">${r.decision === "keep_local" ? "🔒" : ""}</span>
+ </div>`;
+}
+function queueEmptyText() {
+  if (queue === "needs_review")
+    return 'Queue clear — 0 items need review · <button class="btn sm" onclick="showStep(3)">View Availability Report →</button>';
+  if (queue === "error") return "No errors — nothing failed in the last scan.";
+  if (queue === "duplicates") return "No duplicates found in this library.";
+  if (queue === "safe_to_delete")
+    return "Nothing is safe to delete yet — items streaming on your subscribed services will appear here.";
+  return LIBRARY_VIEWS[libraryKind].empty;
+}
+function renderQueue() {
+  const listEl = $("queueList");
+  if (!listEl) return;
+  displayRows = displayRowsFor(rows);
+  if (view === "grid") {
+    listEl.style.display = "none";
+    $("gridView").style.display = "grid";
+    renderGrid();
+  } else {
+    $("gridView").style.display = "none";
+    listEl.style.display = "block";
+    if (!displayRows.length) {
+      listEl.innerHTML = `<div class="empty">${queueEmptyText()}</div>`;
+    } else if (density === "grouped" && queue === "all") {
+      let html = "";
+      const bucketOrder = [
+        "safe_to_delete",
+        "rent_or_buy",
+        "keep_local",
+        "needs_review",
+        "error",
+      ];
+      for (const b of bucketOrder) {
+        const brows = displayRows
+          .map((r, i) => [r, i])
+          .filter(([r]) => (r.decision || "keep_local") === b);
+        if (!brows.length) continue;
+        const bytes = brows.reduce((a, [r]) => a + (+r.file_size || 0), 0);
+        html += `<div class="group-head">${esc(QUEUE_LABELS[b] || b)} — ${fmtBytes(bytes)}</div>`;
+        let lastParent = "";
+        for (const [r, i] of brows) {
+          const parent = rowParent(r);
+          if (parent && parent !== lastParent) {
+            html += `<div class="parent-head">${esc(parent)}</div>`;
+            lastParent = parent;
+          }
+          html += queueRowHtml(r, i);
+        }
+      }
+      listEl.innerHTML = html;
+    } else if (density === "grouped") {
+      let html = "";
+      let lastParent = "";
+      displayRows.forEach((r, i) => {
+        const parent = rowParent(r);
+        if (parent && parent !== lastParent) {
+          html += `<div class="parent-head">${esc(parent)}</div>`;
+          lastParent = parent;
+        }
+        html += queueRowHtml(r, i);
+      });
+      listEl.innerHTML = html;
+    } else {
+      listEl.innerHTML = displayRows.map((r, i) => queueRowHtml(r, i)).join("");
+    }
+  }
+  updateQueueHead();
+  updateBulkBar();
+  listEl.querySelectorAll("[data-pick]").forEach((c) => {
+    c.onclick = (e) => {
+      e.stopPropagation();
+      const p = c.dataset.pick;
+      c.checked ? selected.add(p) : selected.delete(p);
+      updateBulkBar();
+    };
+  });
+}
+function renderTable() {
+  renderQueue();
+}
+function updateQueueHead() {
+  syncText("queueTitle", QUEUE_LABELS[queue] || queue);
+  const bytes = displayRows.reduce((a, r) => a + (+r.file_size || 0), 0);
+  syncText("queueSub", `${displayRows.length} of ${totalRows} items · ${fmtBytes(bytes)}`);
+}
+function syncText(id, v) {
+  const el = $(id);
+  if (el) el.textContent = v;
+}
+function updateBulkBar() {
+  const bar = $("bulkBar");
+  if (!bar) return;
+  bar.hidden = selected.size === 0;
+  syncText("bulkCount", `${selected.size} selected`);
+}
+async function refreshRail() {
+  try {
+    const d = await api("/api/report?library=" + libraryKind);
+    syncText("countAll", d.total);
+    syncText("countSafe", d.buckets.safe_to_delete.count);
+    syncText("bytesSafe", fmtBytes(d.buckets.safe_to_delete.bytes));
+    syncText("countRent", d.buckets.rent_or_buy.count);
+    syncText("countKeep", d.buckets.keep_local.count);
+    syncText("countReview", d.buckets.needs_review.count);
+    syncText("countErr", d.buckets.error.count);
+    syncText("countDup", d.duplicates ?? rows.filter((r) => r.duplicate).length);
+  } catch (_) {}
+}
+function showUndoBtn() {
+  $("undoBtn").style.display = "inline-block";
+}
+async function setDecisionPaths(paths, mode, candidateId = null) {
+  const r = await api("/api/decisions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paths, library: libraryKind, decision: mode, candidate_id: candidateId }),
+  });
+  toast(
+    mode === "keep_local"
+      ? "Locked as Keep Local"
+      : mode === "confirmed"
+        ? "Match confirmed"
+        : "Decision cleared",
+  );
+  if (mode) {
+    undoMode = "decision";
+    undoPaths = [...paths];
+    showUndoBtn();
+  }
+  loadResults();
+  return r;
+}
+async function downloadSelectedCsv() {
+  const resp = await fetch("/api/export/selected", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+    body: JSON.stringify({ paths: [...selected], library: libraryKind, fmt: "csv" }),
+  });
+  if (!resp.ok) {
+    toast("Export failed");
+    return;
+  }
+  const blob = await resp.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `streamcheck-${libraryKind}-selected.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+async function recheckPaths(paths) {
+  if (!paths.length) return;
+  toast(`Re-checking ${paths.length} item(s)…`);
+  const r = await api("/api/recheck", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paths, library: libraryKind, cfg: collectConfig() }),
+  });
+  for (const p of paths) candCache.delete(libraryKind + "|" + p);
+  toast(`Re-checked ${r.updated} item(s)`);
+  loadResults();
+}
+async function openQuarantine(paths) {
+  if (!paths.length) {
+    toast("Select at least one item first");
+    return;
+  }
+  let dry;
+  try {
+    dry = await api("/api/quarantine", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths, dry_run: true }),
+    });
+  } catch (e) {
+    toast("Quarantine preview failed: " + e.message);
+    return;
+  }
+  showModal(
+    "Move to quarantine?",
+    `<p>These files will be <b>moved</b> out of your library into the quarantine folder (nothing is permanently deleted; everything can be restored with Undo).</p>
+   <p><b>${dry.count} files · ${fmtBytes(dry.bytes)}</b> will be freed for re-download/streaming.</p>
+   <pre>${esc(dry.items.slice(0, 20).map((i) => `${middlTruncate(i.path, 70)} (${fmtBytes(i.bytes)})`).join("\n"))}</pre>
+   ${dry.items.length > 20 ? `<p class="muted">…and ${dry.items.length - 20} more</p>` : ""}
+   <div style="display:flex;gap:8px;margin-top:14px">
+     <button class="btn sm danger" id="qConfirm">Move to quarantine</button>
+     <button class="btn sm ghost" onclick="closeModal()">Cancel</button>
+   </div>`,
+  );
+  $("qConfirm").onclick = async () => {
+    try {
+      const r = await api("/api/quarantine", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths, confirm: true }),
+      });
+      undoMode = "quarantine";
+      undoActionId = r.action_id;
+      showUndoBtn();
+      closeModal();
+      toast(`Quarantined ${r.count} item(s) · ${fmtBytes(r.bytes)}`);
+      loadResults();
+    } catch (e) {
+      toast("Quarantine failed: " + e.message);
+    }
+  };
+}
+function bindQueueUI() {
+  document.querySelectorAll(".rail-item[data-queue]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.queue === queue);
+    b.onclick = () => {
+      queue = b.dataset.queue;
+      page = 0;
+      document
+        .querySelectorAll(".rail-item[data-queue]")
+        .forEach((x) => x.classList.toggle("active", x === b));
+      loadResults();
+    };
+  });
+  $("queueFilter").addEventListener("input", (e) => {
+    queueFilterText = e.target.value.trim().toLowerCase();
+    cursor = -1;
+    renderQueue();
+  });
+  $("sortSelect").onchange = (e) => {
+    const [k, d] = e.target.value.split(":");
+    sortKey = k;
+    sortDir = parseInt(d) || 1;
+    loadResults();
+  };
+  $("densityGrouped").onclick = () => {
+    density = "grouped";
+    setView("table");
+  };
+  $("densityFlat").onclick = () => {
+    density = "flat";
+    setView("table");
+  };
+  $("densityGrid").onclick = () => setView("grid");
+  $("bulkConfirmBtn").onclick = async () => {
+    if (!selected.size) return;
+    const paths = [...selected];
+    await api("/api/results/confirm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths }),
+    });
+    undoMode = "confirm";
+    undoPaths = paths;
+    showUndoBtn();
+    await setDecisionPaths(paths, "confirmed");
+  };
+  $("bulkKeepBtn").onclick = () => setDecisionPaths([...selected], "keep_local");
+  $("bulkExportBtn").onclick = downloadSelectedCsv;
+  $("bulkRecheckBtn").onclick = () => recheckPaths([...selected]);
+  $("bulkQuarantineBtn").onclick = () => openQuarantine([...selected]);
+  $("railSettingsBtn").onclick = () => showStep(1);
+  $("shortcutsBtn").onclick = () => showShortcuts();
+  const rr = $("regionRail");
+  if (rr) {
+    rr.value = $("regionTop")?.value || rr.value;
+    rr.onchange = () => {
+      $("regionTop").value = rr.value;
+      $("region").value = rr.value;
+      saveConfig();
+      loadResults();
+    };
+  }
+}
+function showShortcuts() {
+  showModal(
+    "Keyboard shortcuts",
+    `<table class="offers-table"><tbody>
+   ${[
+     ["Ctrl/Cmd + K", "Focus global search"],
+     ["Ctrl/Cmd + F", "Focus queue filter"],
+     ["↑ / ↓", "Move in queue"],
+     ["Enter", "Confirm match (triage)"],
+     ["J", "Wrong match — reject candidate"],
+     ["K", "Skip to next item"],
+     ["L", "Keep Local (lock)"],
+     ["Ctrl/Cmd + Z", "Undo last action"],
+     ["?", "This cheat sheet"],
+   ]
+     .map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${esc(v)}</td></tr>`)
+     .join("")}
+   </tbody></table><p class="muted">Single-key shortcuts are disabled while typing in a field.</p>`,
+  );
+}
+
 function renderGrid() {
   const g = $("gridView");
   const v = LIBRARY_VIEWS[libraryKind];
-  g.innerHTML = rows
+  g.innerHTML = displayRows
     .map((r) => {
-      const idx = rows.indexOf(r);
+      const idx = displayRows.indexOf(r);
       const artwork = proxyArt(v.artwork(r));
       return `<div class="tile" role="button" tabindex="0" aria-label="Details for ${esc(r.matched || r.title)}" onclick="detail(${idx})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();detail(${idx})}" >${artwork ? `<img loading="lazy" src="${esc(artwork)}" alt="">` : '<div style="aspect-ratio:2/3;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:28px">◈</div>'}<div><b>${esc(r.matched || r.title)}</b><br><span class="muted">${v.gridSub(r)}</span>${r.needs_review ? '<span class="pill review">review</span>' : ""}</div></div>`;
     })
@@ -806,12 +1163,16 @@ function renderGrid() {
 
 function setView(v) {
   view = v;
-  $("resultsView").style.display = v === "table" ? "block" : "none";
-  $("gridView").style.display = v === "grid" ? "grid" : "none";
-  $("tableBtn").classList.toggle("primary", v === "table");
-  $("gridBtn").classList.toggle("primary", v === "grid");
+  const gridOn = v === "grid";
+  const ql = $("queueList");
+  if (ql) ql.style.display = gridOn ? "none" : "block";
+  $("gridView").style.display = gridOn ? "grid" : "none";
+  $("densityGrouped")?.classList.toggle("active", !gridOn && density === "grouped");
+  $("densityFlat")?.classList.toggle("active", !gridOn && density === "flat");
+  $("densityGrid")?.classList.toggle("active", gridOn);
   syncUrl();
 }
+
 function providerLinks(r) {
   const list =
     r.music_providers ||
@@ -830,29 +1191,422 @@ function providerLinks(r) {
       .join("")
   );
 }
+function selectRow(i, opts = {}) {
+  if (i < 0 || i >= displayRows.length) return;
+  cursor = i;
+  const listEl = $("queueList");
+  const st = listEl ? listEl.scrollTop : 0;
+  renderQueue();
+  if (listEl && opts.keepScroll !== false) listEl.scrollTop = st;
+  const row = displayRows[i];
+  inspectorRow = row;
+  if (window.matchMedia("(max-width: 899px)").matches)
+    document.body.classList.add("inspector-open");
+  renderInspector(row);
+}
 function detail(i) {
-  const r = rows[i];
-  if (!r) return;
+  selectRow(i);
+}
+function copyPath(p) {
+  if (navigator.clipboard)
+    navigator.clipboard
+      .writeText(p)
+      .then(() => toast("Path copied"))
+      .catch(() => toast("Copy failed"));
+}
+function offersForRow(r) {
+  const hits =
+    r.music_providers ||
+    r.audio_providers ||
+    r.comic_providers ||
+    r.providers_list ||
+    [];
+  if (hits.length)
+    return hits.map((h) => ({
+      provider: h.name,
+      type: h.status === "found" ? "flatrate" : h.status || "flatrate",
+      url: h.url || "",
+      priceFormatted: null,
+      isUserSubscribed: (config.my_subscriptions || []).includes(h.name),
+    }));
+  const offers = [];
+  for (const n of r.streaming_names || [])
+    offers.push({
+      provider: n,
+      type: "flatrate",
+      url: (r.service_links || {})[n] || r.url || "",
+      priceFormatted: null,
+      isUserSubscribed: (config.my_subscriptions || []).includes(n),
+    });
+  for (const n of r.rent_buy_names || [])
+    offers.push({
+      provider: n,
+      type: "rent",
+      url: (r.service_links || {})[n] || r.url || "",
+      priceFormatted: null,
+      isUserSubscribed: false,
+    });
+  return offers;
+}
+function localCardHtml(r) {
   const v = LIBRARY_VIEWS[libraryKind];
-  const artwork = proxyArt(v.artwork(r));
-  showModal(
-    v.detailTitle,
-    `<div class="grid2"><div><h2>${esc(v.heading(r))}</h2>
-  <p class="muted">${v.subtitle(r)}</p>
-  ${v.showOverview && r.overview ? `<p>${esc(r.overview)}</p>` : ""}
-  ${v
-    .fields(r)
-    .map((f) => `<p><b>${f[0]}:</b> ${f[1]}</p>`)
+  const art = proxyArt(v.artwork(r));
+  const ids = [
+    r.tmdb_id ? `TMDb ${r.tmdb_id}` : "",
+    r.isrc ? `ISRC ${r.isrc}` : "",
+    r.isbn ? `ISBN ${r.isbn}` : "",
+    r.asin ? `ASIN ${r.asin}` : "",
+    r.musicbrainz_id ? `MBID ${r.musicbrainz_id}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const fields = [
+    ...v.fields(r),
+    ["File size", fmtBytes(r.file_size)],
+    ["Added", String(r.first_seen || "—").slice(0, 10)],
+    [
+      "Last checked",
+      esc(String(r.last_checked_at || r.last_seen || "—").slice(0, 16).replace("T", " ")) +
+        (r.stale ? ' <span class="pill review">stale</span>' : ""),
+    ],
+  ];
+  if (ids) fields.push(["IDs", esc(ids)]);
+  return `<div class="insp-card"><h3>Local file</h3>
+  ${art ? `<img src="${esc(art)}" alt="" style="width:100%;border-radius:10px;margin-bottom:10px">` : ""}
+  <p class="mono" style="font-size:12px;overflow-wrap:anywhere">${esc(r.filepath)}</p>
+  <button class="btn sm ghost" id="inspCopy">Copy path</button>
+  <dl class="kv" style="margin-top:10px">
+  ${fields.map((f) => `<dt>${esc(f[0])}</dt><dd>${f[1]}</dd>`).join("")}
+  </dl></div>`;
+}
+function verdictText(r) {
+  const offers = offersForRow(r);
+  const subs = config.my_subscriptions || [];
+  const usable = config.subscriptions_only && subs.length
+    ? offers.filter((o) => o.type === "flatrate" && subs.includes(o.provider))
+    : offers.filter((o) => o.type === "flatrate");
+  if (r.decision === "safe_to_delete")
+    return `Available to stream on ${usable.length} of your subscribed platforms — Safe to Delete (${fmtBytes(r.file_size)} reclaimable)`;
+  if (r.decision === "rent_or_buy")
+    return "Rent or Buy Only — not included with any subscription you have.";
+  if (r.user_locked) return "Locked as Keep Local — kept on purpose.";
+  return `Keep Local — not currently streaming in ${esc(config.region || "GB")}.`;
+}
+function offersTableHtml(r) {
+  const offers = offersForRow(r);
+  const typeLabel = {
+    flatrate: "Stream",
+    free: "Free",
+    ads: "Free w/ Ads",
+    rent: "Rent",
+    buy: "Buy",
+    search_link: "Search",
+    link: "Product page",
+  };
+  if (!offers.length)
+    return '<p class="muted">No streaming offers found for this item.</p>';
+  return `<table class="offers-table"><thead><tr><th>Provider</th><th>Type</th><th>Price</th><th>Yours</th><th></th></tr></thead><tbody>
+  ${offers
+    .map(
+      (o) =>
+        `<tr><td>${esc(o.provider)}</td><td>${esc(typeLabel[o.type] || o.type)}</td><td class="mono">${esc(o.priceFormatted || "Included")}</td><td>${o.isUserSubscribed ? "★" : ""}</td><td>${o.url ? `<button class="btn sm ghost" onclick="openTarget('${q(o.url)}','url')">Open</button>` : ""}</td></tr>`,
+    )
     .join("")}
-  <p><b>Confidence:</b> ${esc(r.match_confidence || 0)}% ${r.needs_review ? '<span class="pill review">needs review</span>' : ""} <span class="muted">${esc(r.source || "")}</span></p>
-  ${r.match_explanation ? `<details><summary style="cursor:pointer;color:var(--primary)">Why this match</summary><pre>${esc(JSON.stringify(r.match_explanation, null, 2))}</pre></details>` : ""}
-  ${providerLinks(r)}
-  ${v.extra ? v.extra(r) : ""}
-  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
-   ${v.actions(r, i)}
-  </div></div><div>${artwork ? `<img src="${esc(artwork)}" alt="" style="width:100%;border-radius:12px">` : `<p class="muted">${v.noArtwork}</p>`}<pre>${esc(r.filepath)}</pre></div></div>`,
+  </tbody></table>`;
+}
+function errorCause(r) {
+  const p = String(r.providers || "");
+  if (p.includes("401") || p.includes("403"))
+    return [
+      "Authentication failed — the API key was rejected by the provider.",
+      true,
+    ];
+  if (p.includes("429") || p.toLowerCase().includes("rate limit"))
+    return [
+      "Provider rate limit hit (429). Wait a moment and retry; lower Req/min in Settings if this repeats.",
+      false,
+    ];
+  if (p.toLowerCase().includes("network"))
+    return [
+      "Network error reaching the provider. Check your connection, then retry.",
+      false,
+    ];
+  const hits =
+    r.music_providers || r.audio_providers || r.comic_providers || [];
+  if (
+    hits.length &&
+    hits.every((h) => h.status === "search_link") &&
+    !r.on_streaming
+  )
+    return [
+      "No confirmed match — only search-link fallbacks because credentials are missing. Add credentials to confirm availability.",
+      true,
+    ];
+  return [p || "This item could not be checked.", false];
+}
+function renderInspectorActions(html) {
+  $("inspectorActions").innerHTML =
+    html +
+    `<div class="shortcut-legend">↑↓ Navigate · Enter Confirm · J Wrong · K Skip · L Keep Local · Ctrl+Z Undo</div>`;
+}
+function wireInspectorActions(r) {
+  const on = (id, fn) => {
+    const b = $(id);
+    if (b) b.onclick = fn;
+  };
+  on("inspConfirm", () => confirmCurrent(r));
+  on("inspWrong", () => wrongMatch(r));
+  on("inspSkip", () => skipNext());
+  on("inspKeep", () => setDecisionPaths([r.filepath], "keep_local"));
+  on("inspUnlock", () => setDecisionPaths([r.filepath], null));
+  on("inspQuarantine", () => openQuarantine([r.filepath]));
+  on("inspRematch", () => rematchRow(r));
+  on("inspFolder", () =>
+    openTarget(r.filepath, libraryKind === "audiobook" ? "folder" : "file"),
+  );
+  on("inspFolderBtn", () =>
+    openTarget(r.filepath, libraryKind === "audiobook" ? "folder" : "file"),
+  );
+  on("inspRecheck", () => recheckPaths([r.filepath]));
+  on("inspCopy", () => copyPath(r.filepath));
+  on("inspWizard", () => openWizard());
+  on("inspRetry", () => recheckPaths([r.filepath]));
+  on("inspManual", () => openRow(cursor));
+  on("inspectorBack", () =>
+    document.body.classList.remove("inspector-open"),
   );
 }
+function inspectorHead(r) {
+  const v = LIBRARY_VIEWS[libraryKind];
+  return `<div class="insp-head">
+   <button class="btn sm ghost" id="inspectorBack">← Back to Queue</button>
+   <span class="muted">Item ${cursor + 1} of ${displayRows.length} · ${esc(v.heading(r))}</span>
+   <span style="flex:1"></span>
+   <button class="btn sm ghost" id="inspFolder" aria-label="Open folder" title="Open folder">📂</button>
+   <button class="btn sm ghost" id="inspRecheck" aria-label="Re-check now" title="Re-check now">⟳</button>
+  </div>`;
+}
+function renderInspector(r) {
+  const body = $("inspectorBody"),
+    actions = $("inspectorActions");
+  if (!body || !actions) return;
+  if (!r) {
+    body.innerHTML = '<p class="muted">Select an item to inspect it.</p>';
+    actions.innerHTML = "";
+    return;
+  }
+  const gen = ++inspGen;
+  const bucket = r.decision || "keep_local";
+  const head = inspectorHead(r);
+  if (bucket === "error") {
+    const [cause, auth] = errorCause(r);
+    body.innerHTML = `${head}<div class="insp-cards">
+     ${localCardHtml(r)}
+     <div class="insp-card"><h3>What went wrong</h3>
+       <p><span class="pill error">Error</span></p>
+       <p>${esc(cause)}</p>
+       <p class="muted mono" style="font-size:12px">${esc(r.providers || "")}</p>
+       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+         ${auth ? '<button class="btn sm primary" id="inspWizard">Add API key</button>' : ""}
+         <button class="btn sm" id="inspRetry">Retry</button>
+         <button class="btn sm" id="inspManual">Manual search</button>
+       </div>
+     </div></div>`;
+    renderInspectorActions(
+      `<div class="action-row">
+       <button class="btn sm" id="inspRecheck2">Re-check Now</button>
+       <button class="btn sm" id="inspFolder2">Open Folder</button>
+       <button class="btn sm ghost" id="inspSkip">Skip [K]</button>
+      </div>`,
+    );
+    wireInspectorActions(r);
+    const r2 = $("inspRecheck2");
+    if (r2) r2.onclick = () => recheckPaths([r.filepath]);
+    const f2 = $("inspFolder2");
+    if (f2)
+      f2.onclick = () =>
+        openTarget(r.filepath, libraryKind === "audiobook" ? "folder" : "file");
+    return;
+  }
+  if (bucket === "needs_review") {
+    body.innerHTML = `${head}<div class="insp-cards">
+     ${localCardHtml(r)}
+     <div class="insp-card"><h3>Ranked streaming matches</h3><div id="candList"><p class="muted">Loading candidates…</p></div></div>
+    </div>`;
+    renderInspectorActions(
+      `<div class="action-row">
+       <button class="btn primary sm" id="inspConfirm">Confirm Match [Enter]</button>
+       <button class="btn sm" id="inspWrong">Wrong Match [J]</button>
+       <button class="btn sm" id="inspSkip">Skip [K]</button>
+       <button class="btn sm" id="inspKeep">Keep Local [L]</button>
+      </div>`,
+    );
+    wireInspectorActions(r);
+    loadCandidates(r, gen);
+    return;
+  }
+  const verdictCls =
+    bucket === "safe_to_delete" ? "safe" : bucket === "rent_or_buy" ? "rent" : "keep";
+  body.innerHTML = `${head}
+   <div class="verdict ${verdictCls}">${esc(verdictText(r))}</div>
+   ${r.quality_warning ? `<div class="warnbox">⚠ ${esc(r.quality_warning)}</div>` : ""}
+   <div class="insp-cards">
+     ${localCardHtml(r)}
+     <div class="insp-card"><h3>Availability in ${esc(config.region || "GB")}</h3>
+       ${offersTableHtml(r)}
+       <p class="muted" style="font-size:11px;margin-top:8px">Last checked ${esc(String(r.last_checked_at || r.last_seen || "—").slice(0, 16).replace("T", " "))}${r.stale ? ' · <span class="pill review">stale — re-check recommended</span>' : ""}</p>
+     </div>
+   </div>`;
+  renderInspectorActions(
+    `<div class="action-row">
+     ${bucket === "safe_to_delete" ? '<button class="btn sm danger" id="inspQuarantine">Move to Quarantine</button>' : ""}
+     ${r.user_locked ? '<button class="btn sm" id="inspUnlock">Unlock (allow streaming verdict)</button>' : '<button class="btn sm" id="inspKeep">Lock as Keep Local [L]</button>'}
+     <button class="btn sm" id="inspRematch">Rematch</button>
+     <button class="btn sm" id="inspFolderBtn">Open Folder</button>
+     <button class="btn sm" id="inspRecheck">Re-check Now</button>
+    </div>`,
+  );
+  wireInspectorActions(r);
+}
+async function loadCandidates(r, gen) {
+  const key = libraryKind + "|" + r.filepath;
+  let data;
+  if (candCache.has(key)) data = candCache.get(key);
+  else {
+    try {
+      data = await api(
+        "/api/candidates?library=" + libraryKind + "&path=" + encodeURIComponent(r.filepath),
+      );
+      candCache.set(key, data);
+    } catch (e) {
+      if (gen === inspGen) {
+        const el = $("candList");
+        if (el)
+          el.innerHTML = `<p class="muted">Could not load candidates: ${esc(e.message)}</p>`;
+      }
+      return;
+    }
+  }
+  if (gen !== inspGen) return;
+  inspectorCandidates = data.candidates || [];
+  inspectorSelCand = data.current_id || inspectorCandidates[0]?.id || null;
+  renderCandidateList(r);
+}
+function renderCandidateList(r) {
+  const el = $("candList");
+  if (!el) return;
+  if (!inspectorCandidates.length) {
+    el.innerHTML = '<p class="muted">No candidates found — try Rematch.</p>';
+    return;
+  }
+  const typeLabel = {
+    flatrate: "Stream",
+    free: "Free",
+    ads: "Free w/ Ads",
+    rent: "Rent",
+    buy: "Buy",
+    search_link: "Search",
+    link: "Product page",
+  };
+  el.innerHTML = inspectorCandidates
+    .map((c, i) => {
+      const conf = Math.round(c.confidence || 0);
+      const cls = conf >= 85 ? "High Match" : conf >= 70 ? "Medium Match" : "Low Match";
+      return `<label class="cand ${String(c.id) === String(inspectorSelCand) ? "sel" : ""}">
+   <input type="radio" name="inspCand" value="${esc(c.id)}" ${String(c.id) === String(inspectorSelCand) ? "checked" : ""}>
+   ${c.posterUrl ? `<img class="cand-thumb" loading="lazy" src="${esc(proxyArt(c.posterUrl))}" alt="">` : '<div class="qthumb placeholder">◈</div>'}
+   <div class="cand-main"><div class="cand-rank">#${i + 1} ${i === 0 ? "Top Candidate" : "Alternative"}</div>
+   <div class="cand-title">${esc(c.title)} ${c.year ? "(" + esc(c.year) + ")" : ""}</div>
+   <div class="cand-conf"><div class="conf-bar"><span style="width:${conf}%"></span></div><span class="mono">${conf}% Confidence · ${cls}</span></div>
+   ${c.matchSignals?.length ? `<div class="cand-signals">${c.matchSignals.map((s) => `<span class="pill">${esc(s)}</span>`).join("")}</div>` : ""}
+   <div class="cand-offers">${(c.offers || []).map((o) => `<span class="pill ${o.type === "rent" || o.type === "buy" ? "rent" : o.type === "flatrate" || o.type === "free" ? "stream" : ""}">${esc(o.provider)} · ${esc(o.priceFormatted || typeLabel[o.type] || o.type)}${o.isUserSubscribed ? " ★" : ""}</span>`).join("")}</div>
+   </div></label>`;
+    })
+    .join("");
+  el.querySelectorAll('input[name="inspCand"]').forEach((rd) => {
+    rd.onchange = () => {
+      inspectorSelCand = rd.value;
+      renderCandidateList(r);
+    };
+  });
+}
+async function confirmCurrent(r) {
+  const cid = inspectorSelCand;
+  if (
+    libraryKind === "video" &&
+    cid &&
+    String(cid) !== String(r.tmdb_id || "")
+  ) {
+    try {
+      const d = await api("/api/candidates/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: r.filepath,
+          library: libraryKind,
+          candidate_id: String(cid),
+        }),
+      });
+      toast("Match confirmed: " + (d.matched || ""));
+      undoMode = "confirm";
+      undoPaths = [r.filepath];
+      showUndoBtn();
+      candCache.delete(libraryKind + "|" + r.filepath);
+      loadResults();
+    } catch (e) {
+      toast("Confirm failed: " + e.message);
+    }
+    return;
+  }
+  await api("/api/results/confirm", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paths: [r.filepath] }),
+  });
+  undoMode = "confirm";
+  undoPaths = [r.filepath];
+  showUndoBtn();
+  await setDecisionPaths([r.filepath], "confirmed", cid);
+}
+async function wrongMatch(r) {
+  const cid = inspectorSelCand;
+  if (!cid) {
+    toast("No candidate to reject");
+    return;
+  }
+  try {
+    await api("/api/decisions/reject", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        path: r.filepath,
+        library: libraryKind,
+        candidate_id: String(cid),
+      }),
+    });
+  } catch (e) {
+    toast("Reject failed: " + e.message);
+    return;
+  }
+  candCache.delete(libraryKind + "|" + r.filepath);
+  toast("Candidate rejected — it will not resurface");
+  loadResults();
+  skipNext();
+}
+function skipNext() {
+  if (cursor < displayRows.length - 1) selectRow(cursor + 1);
+  else toast("End of queue");
+}
+function rematchRow(r) {
+  if (libraryKind === "music")
+    rematch(r.filepath, r.title, "Music", r.artist || "");
+  else if (libraryKind === "audiobook")
+    rematch(r.filepath, r.title, "Audiobook", r.author || "");
+  else if (libraryKind === "comic")
+    rematch(r.filepath, r.series || r.title, "Comic", "");
+  else rematch(r.filepath, r.title, r.type, "");
+}
+
 
 function openRow(i) {
   if (rows[i]?.url) openTarget(rows[i].url, "url");
@@ -1546,8 +2300,6 @@ $("imdbBtn").onclick = async () => {
       (s.ok ? "Download started; watch the status bar." : "Could not start"),
   );
 };
-$("tableBtn").onclick = () => setView("table");
-$("gridBtn").onclick = () => setView("grid");
 setView("table");
 $("exportBtn").onclick = () => {
   location.href =
@@ -1566,21 +2318,6 @@ $("clearBtn").onclick = async () => {
   undoMode = "clear";
   $("undoBtn").style.display = "inline-block";
 };
-$("confirmBtn").onclick = async () => {
-  if (!selected.size) {
-    toast("Select rows first");
-    return;
-  }
-  const r = await api("/api/results/confirm", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ paths: [...selected] }),
-  });
-  toast(`Confirmed ${r.confirmed} row(s)`);
-  undoMode = "confirm";
-  $("undoBtn").style.display = "inline-block";
-  loadResults();
-};
 $("undoBtn").onclick = async () => {
   try {
     if (undoMode === "clear") {
@@ -1593,11 +2330,26 @@ $("undoBtn").onclick = async () => {
         body: JSON.stringify({}),
       });
       toast(`Unconfirmed ${r.restored} row(s)`);
+    } else if (undoMode === "decision") {
+      await api("/api/decisions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths: undoPaths, library: libraryKind, decision: null }),
+      });
+      toast("Decision cleared");
+    } else if (undoMode === "quarantine") {
+      const r = await api("/api/quarantine/undo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action_id: undoActionId }),
+      });
+      toast(`Restored ${r.restored} item(s) from quarantine`);
     }
   } catch (e) {
     toast("Undo failed: " + e.message);
   }
   undoMode = null;
+  undoPaths = [];
   $("undoBtn").style.display = "none";
   loadResults();
 };
@@ -1712,6 +2464,18 @@ $("libraryKind").addEventListener("change", async () => {
     $("libraryKind").value = urlLib;
   }
   applyLibraryKind(false);
+  bindQueueUI();
+  const urlQueue = urlp.get("queue");
+  if (
+    urlQueue &&
+    ["all", "safe_to_delete", "rent_or_buy", "keep_local", "needs_review", "duplicates", "error"].includes(urlQueue)
+  ) {
+    queue = urlQueue;
+    document
+      .querySelectorAll(".rail-item[data-queue]")
+      .forEach((b) => b.classList.toggle("active", b.dataset.queue === queue));
+  }
+  if (urlp.get("density") === "flat") density = "flat";
   if (
     urlp.get("type") &&
     [...$("typeFilter").options].some((o) => o.value === urlp.get("type"))

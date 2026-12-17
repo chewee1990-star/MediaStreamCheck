@@ -3067,10 +3067,11 @@ def filtered_rows(kind=None):
     allowed_sorts = {
         "matched", "title", "type", "providers", "resolution", "codec", "change",
         "artist", "album", "author", "series", "publisher", "filepath",
-        "duration_sec", "page_count", "year",
+        "duration_sec", "page_count", "year", "file_size", "first_seen",
+        "match_confidence", "decision",
     }
     if sort_key in allowed_sorts:
-        numeric = sort_key in ("duration_sec", "page_count", "year")
+        numeric = sort_key in ("duration_sec", "page_count", "year", "file_size", "match_confidence")
 
         def _sort_value(row):
             value = row.get(sort_key)
@@ -3824,6 +3825,10 @@ def unconfirm_rows():
                     entry["row"]["needs_review"] = was_review
                     entry["row"]["match_confidence"] = was_confidence
                     _db_put(kind_name, path, entry)
+                existing_decision = DB.get_decision(kind_name, decision_key(row)) or {}
+                existing_decision.pop("confirmed", None)
+                existing_decision.pop("candidate_id", None)
+                DB.put_decision(kind_name, decision_key(row), existing_decision)
                 restored += 1
                 break
     return jsonify({"ok": True, "restored": restored})
@@ -4100,6 +4105,62 @@ def item_candidates():
                     "current_id": current_id})
 
 
+@app.route("/api/candidates/confirm", methods=["POST"])
+def confirm_candidate():
+    data = request.get_json(silent=True) or {}
+    kind = data.get("library") if data.get("library") in LIBRARY_KINDS else "video"
+    path = data.get("path", "")
+    candidate_id = str(data.get("candidate_id") or "")
+    row = _find_row(kind, path)
+    if row is None or not candidate_id:
+        return jsonify({"ok": False, "message": "Row or candidate not found."}), 404
+    cfg = apply_env_secrets(load_config())
+    if kind == "video":
+        media_type = "tv" if row.get("type") == "TV" else "movie"
+        region = (cfg.get("region") or "GB").upper()
+        try:
+            match = engine._fetch_tmdb_by_id(cfg.get("api_key", ""), media_type, candidate_id)
+        except (TypeError, ValueError):
+            match = None
+        if not match:
+            return jsonify({"ok": False, "message": "Candidate not found on TMDb."}), 404
+        info = engine._cached_provider(cfg.get("api_key", ""), media_type, match["id"], region)
+        matched = match["title"] + (f" ({match['year']})" if match.get("year") else "")
+        row.update({
+            "matched": matched, "providers": info["description"],
+            "provider_names": info["names"],
+            "streaming_names": info.get("streaming_names", []),
+            "rent_buy_names": info.get("rent_buy_names", []),
+            "on_streaming": info["streaming"], "url": info.get("url", ""),
+            "service_links": engine._service_links(
+                match.get("title", ""), media_type, region, info.get("streaming_names", [])),
+            "tmdb_id": match.get("id"), "match_confidence": 100,
+            "needs_review": False, "change": "", "is_new": False,
+        })
+        row["providers_list"] = tmdb_watch_hits_from_row(row)
+        entry = cache_for_kind("video").get(path)
+        if isinstance(entry, dict):
+            entry["match"] = match
+            entry.setdefault("providers_by_region", {})[region] = info
+            entry["row"] = dict(row)
+            _db_put("video", path, entry)
+        engine._mark_duplicates()
+    else:
+        row["needs_review"] = False
+        row["match_confidence"] = 100
+        entry = cache_for_kind(kind).get(path)
+        if isinstance(entry, dict) and isinstance(entry.get("row"), dict):
+            entry["row"]["needs_review"] = False
+            entry["row"]["match_confidence"] = 100
+            _db_put(kind, path, entry)
+    key = decision_key(row)
+    existing = DB.get_decision(kind, key) or {}
+    existing["confirmed"] = True
+    existing["candidate_id"] = candidate_id
+    DB.put_decision(kind, key, existing)
+    return jsonify({"ok": True, "matched": row.get("matched", "")})
+
+
 def _force_reprocess(row, kind, cfg):
     path = row["filepath"]
     if kind == "video":
@@ -4277,6 +4338,7 @@ def availability_report():
         "reclaimable_bytes": buckets["safe_to_delete"]["bytes"],
         "needs_review": buckets["needs_review"]["count"],
         "buckets": buckets, "shelves": shelves,
+        "duplicates": sum(1 for r in rows if r.get("duplicate")),
         "last_updated": max([str(r.get("last_seen") or "") for r in rows], default=""),
     })
 
