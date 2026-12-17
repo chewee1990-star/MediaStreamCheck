@@ -2346,6 +2346,11 @@ async function loadAnalyserFiles(dim, value, chip) {
   box.querySelectorAll("[data-play]").forEach((b) => {
     b.onclick = () => playAnalyserFile(b.dataset.play, b);
   });
+  // The panel lives below the dashboard grid — scroll it into view so the
+  // selection visibly takes effect, and flash it briefly.
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+  box.classList.add("flash");
+  setTimeout(() => box.classList.remove("flash"), 1600);
 }
 function playAnalyserFile(path, btn) {
   const wrap = $("analyserPlayer"),
@@ -2366,7 +2371,7 @@ function playAnalyserFile(path, btn) {
   audio.play().catch(() => {
     if (lbl) lbl.textContent = path + " — preview failed to load";
   });
-  btn?.scrollIntoView({ block: "nearest" });
+  wrap.scrollIntoView({ block: "nearest" });
 }
 async function drawAnalyserPlot() {
   const canvas = $("analyserPlot");

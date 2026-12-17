@@ -146,7 +146,7 @@ for cross-checking.
 
 ## Versioning
 
-Current version: **3.2.0**. Whenever changes are made, increment the version
+Current version: **3.2.1**. Whenever changes are made, increment the version
 minor (features) or patch (fixes), updating both `pyproject.toml` and the
 sidebar version label in `source\templates\index.html`. When the version
 increments, also create a snapshot subfolder in the project root named

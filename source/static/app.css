@@ -1344,6 +1344,13 @@ video.player {
   max-height: 300px;
   overflow: auto;
   margin-top: 10px;
+  scroll-margin-top: 12px;
+  transition: outline-color 0.4s ease;
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+}
+.analyser-files.flash {
+  outline-color: var(--primary);
 }
 .analyser-files table {
   width: 100%;

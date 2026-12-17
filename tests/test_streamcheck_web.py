@@ -1284,6 +1284,9 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("openDelete", js)
         self.assertIn("analyserAudio", js)
         self.assertIn("playAnalyserFile", js)
+        # Selecting a facet scrolls the results panel into view (regression:
+        # the list loaded below the fold and looked broken).
+        self.assertIn('box.scrollIntoView({ behavior: "smooth", block: "start" })', js)
 
     def test_62_service_filter_population(self):
         old_rows = web.MUSIC_ROWS
