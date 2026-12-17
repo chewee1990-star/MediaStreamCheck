@@ -1127,6 +1127,7 @@ function bindQueueUI() {
       loadResults();
     };
   }
+  bindKeyboard();
 }
 function showShortcuts() {
   showModal(
@@ -1141,12 +1142,109 @@ function showShortcuts() {
      ["K", "Skip to next item"],
      ["L", "Keep Local (lock)"],
      ["Ctrl/Cmd + Z", "Undo last action"],
+     ["Esc", "Close dialog / go back to queue"],
      ["?", "This cheat sheet"],
    ]
      .map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${esc(v)}</td></tr>`)
      .join("")}
    </tbody></table><p class="muted">Single-key shortcuts are disabled while typing in a field.</p>`,
   );
+}
+let keyboardBound = false;
+function bindKeyboard() {
+  if (keyboardBound) return;
+  keyboardBound = true;
+  document.addEventListener("keydown", (e) => {
+    const overlay = $("overlay");
+    const modalOpen = overlay && overlay.style.display === "flex";
+    const t = e.target;
+    const typing =
+      t &&
+      (t.tagName === "INPUT" ||
+        t.tagName === "TEXTAREA" ||
+        t.tagName === "SELECT" ||
+        t.isContentEditable);
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key;
+    if (mod && !e.shiftKey && !e.altKey) {
+      const lk = String(key).toLowerCase();
+      if (lk === "k") {
+        e.preventDefault();
+        $("search")?.focus();
+        $("search")?.select();
+        return;
+      }
+      if (lk === "f") {
+        e.preventDefault();
+        showStep(2);
+        $("queueFilter")?.focus();
+        $("queueFilter")?.select();
+        return;
+      }
+      if (lk === "z") {
+        if (typing) return;
+        const u = $("undoBtn");
+        if (u && u.style.display !== "none") {
+          e.preventDefault();
+          u.click();
+        }
+        return;
+      }
+    }
+    if (key === "Escape") {
+      if (modalOpen) {
+        e.preventDefault();
+        closeModal();
+        return;
+      }
+      if (document.body.classList.contains("inspector-open")) {
+        document.body.classList.remove("inspector-open");
+      }
+      return;
+    }
+    if (typing || modalOpen || e.altKey || mod) return;
+    if (key === "?") {
+      e.preventDefault();
+      showShortcuts();
+      return;
+    }
+    if (document.body.dataset.step !== "2") return;
+    if (key === "ArrowDown") {
+      e.preventDefault();
+      if (cursor < displayRows.length - 1) selectRow(cursor + 1);
+      return;
+    }
+    if (key === "ArrowUp") {
+      e.preventDefault();
+      if (cursor > 0) selectRow(cursor - 1);
+      return;
+    }
+    if (key === "Enter") {
+      if (t && t.tagName === "BUTTON") return;
+      if (
+        inspectorRow &&
+        (inspectorRow.decision || "") === "needs_review"
+      ) {
+        e.preventDefault();
+        confirmCurrent(inspectorRow);
+      }
+      return;
+    }
+    if (!inspectorRow) return;
+    const lk = String(key).toLowerCase();
+    if (lk === "j") {
+      if ((inspectorRow.decision || "") === "needs_review") {
+        e.preventDefault();
+        wrongMatch(inspectorRow);
+      }
+    } else if (lk === "k") {
+      e.preventDefault();
+      skipNext();
+    } else if (lk === "l") {
+      e.preventDefault();
+      setDecisionPaths([inspectorRow.filepath], "keep_local");
+    }
+  });
 }
 
 function renderGrid() {
@@ -1198,6 +1296,9 @@ function selectRow(i, opts = {}) {
   const st = listEl ? listEl.scrollTop : 0;
   renderQueue();
   if (listEl && opts.keepScroll !== false) listEl.scrollTop = st;
+  listEl
+    ?.querySelector(`.qrow[data-idx="${i}"]`)
+    ?.scrollIntoView({ block: "nearest" });
   const row = displayRows[i];
   inspectorRow = row;
   if (window.matchMedia("(max-width: 899px)").matches)
