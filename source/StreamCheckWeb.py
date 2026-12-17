@@ -25,10 +25,7 @@ import subprocess
 import sys
 import threading
 import time
-import unicodedata
 import webbrowser
-import zipfile
-import xml.etree.ElementTree as ET
 from urllib.parse import quote_plus
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -46,6 +43,16 @@ from flask import (
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import streamcheck_core as core  # noqa: E402
 from streamcheck_db import Storage  # noqa: E402
+from streamcheck_metadata import (  # noqa: E402
+    _parse_year, chapter_gaps, group_audiobooks, normalise_title,
+    parse_comic_filename, read_audio_metadata, read_comic_metadata,
+    shutil_which,
+)
+from streamcheck_providers import (  # noqa: E402,F401
+    ProviderClient, parse_comicvine_issues, parse_deezer_tracks,
+    parse_google_books, parse_itunes_songs, parse_musicbrainz_recordings,
+    parse_open_library, parse_spotify_audiobooks, parse_spotify_tracks,
+)
 
 try:
     from rapidfuzz import fuzz
@@ -65,12 +72,6 @@ try:
     HAVE_WAITRESS = True
 except ImportError:  # pragma: no cover
     HAVE_WAITRESS = False
-
-try:
-    import mutagen
-    HAVE_MUTAGEN = True
-except ImportError:  # pragma: no cover
-    HAVE_MUTAGEN = False
 
 try:
     import ytmusicapi
@@ -397,6 +398,9 @@ def lookup_cache_set(name, key, value):
             pass
 
 
+PROVIDERS_CLIENT = ProviderClient(lookup_cache, lookup_cache_set)
+
+
 # ---------------------------------------------------------------------------
 # Headless engine adapter
 # ---------------------------------------------------------------------------
@@ -449,15 +453,8 @@ engine._request_with_retry = rate_limited_request
 # ---------------------------------------------------------------------------
 # Matching helpers
 # ---------------------------------------------------------------------------
-ARTICLES = re.compile(r"^(the|a|an)\s+", re.IGNORECASE)
 
 
-def normalise_title(title):
-    text = unicodedata.normalize("NFKD", str(title or ""))
-    text = text.encode("ascii", "ignore").decode("ascii").lower()
-    text = re.sub(r"[^\w\s]+", " ", text)
-    text = ARTICLES.sub("", text.strip())
-    return re.sub(r"\s+", " ", text).strip()
 
 
 def match_score(title, candidate, year=None, episodes=None):
@@ -500,9 +497,6 @@ def ffprobe_tags(path):
         return {}
 
 
-def shutil_which(name):
-    import shutil
-    return shutil.which(name)
 
 
 def hint_ids(path):
@@ -1032,192 +1026,18 @@ def http_json(url, params=None, headers=None, timeout=12, retries=2):
     return last
 
 
-def _first_text(values):
-    if values is None:
-        return ""
-    if isinstance(values, (list, tuple)):
-        for value in values:
-            text = _first_text(value)
-            if text:
-                return text
-        return ""
-    return str(values).strip()
 
 
-def _tag_value(tags, *keys):
-    if not tags:
-        return ""
-    lowered = {str(k).lower(): v for k, v in dict(tags).items()}
-    for key in keys:
-        if key.lower() in lowered:
-            text = _first_text(lowered[key.lower()])
-            if text:
-                return text
-    return ""
 
 
-def _parse_track_number(text):
-    match = re.search(r"(\d+)", str(text or ""))
-    return int(match.group(1)) if match else 0
 
 
-def _parse_year(text):
-    match = re.search(r"\b(19\d{2}|20\d{2})\b", str(text or ""))
-    return int(match.group(1)) if match else 0
 
 
-def parse_music_filename(filename, parent="", grandparent=""):
-    """Fallback 'Artist - Title', '01 - Artist - Title' parsing."""
-    stem = os.path.splitext(os.path.basename(filename))[0]
-    stem = re.sub(r"\[(?:320|256|192|128) ?kbps\]", "", stem, flags=re.I)
-    stem = re.sub(r"\s+", " ", stem).strip()
-    track_no = 0
-    match = re.match(r"^(\d{1,3})[.\s_-]+(.+)$", stem)
-    rest = stem
-    if match:
-        track_no = int(match.group(1))
-        rest = match.group(2).strip(" -_")
-    artist, title = "", rest
-    parts = re.split(r"\s+-\s+", rest, maxsplit=1)
-    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
-        artist, title = parts[0].strip(), parts[1].strip()
-    title = re.sub(r"\s+", " ", title).strip(" -_")
-    return {
-        "title": title, "artist": artist or grandparent or "",
-        "album": parent or "", "track_no": track_no,
-        "year": _parse_year(stem),
-    }
 
 
-def ffprobe_metadata(path):
-    """Tags/duration via ffprobe (already used for video tags)."""
-    if not shutil_which("ffprobe"):
-        return {}
-    try:
-        result = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json",
-             "-show_format", "-show_streams", path],
-            capture_output=True, text=True, timeout=12,
-        )
-        data = json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return {}
-    fmt = data.get("format") or {}
-    tags = fmt.get("tags") or {}
-    stream = (data.get("streams") or [{}])[0]
-    duration = 0
-    try:
-        duration = int(float(fmt.get("duration") or stream.get("duration") or 0))
-    except (TypeError, ValueError):
-        duration = 0
-    return {
-        "tags": tags, "duration_sec": duration,
-        "codec": stream.get("codec_name", ""),
-        "bitrate": int(fmt.get("bit_rate") or stream.get("bit_rate") or 0),
-    }
 
 
-def read_audio_metadata(path):
-    """Unified track metadata: mutagen first, then ffprobe, then filename."""
-    meta = {
-        "filepath": path, "title": "", "artist": "", "album": "",
-        "album_artist": "", "composer": "", "author": "", "narrator": "",
-        "series": "", "series_index": "", "publisher": "", "year": 0,
-        "track_no": 0, "disc_no": 0, "genre": "", "isrc": "", "asin": "",
-        "isbn": "", "duration_sec": 0, "bitrate": 0, "codec": "",
-        "audio_format": os.path.splitext(path)[1].lower().lstrip(".").upper(),
-        "description": "", "has_cover": False,
-    }
-    parent = os.path.basename(os.path.dirname(os.path.abspath(path)))
-    grandparent = os.path.basename(os.path.dirname(
-        os.path.dirname(os.path.abspath(path))
-    ))
-
-    if HAVE_MUTAGEN:
-        try:
-            audio = mutagen.File(path)
-            if audio is not None:
-                tags = audio.tags or {}
-                meta["title"] = _tag_value(tags, "title", "TIT2", "©nam")
-                meta["artist"] = _tag_value(tags, "artist", "TPE1", "©ART", "aART")
-                meta["album_artist"] = _tag_value(tags, "albumartist", "album artist", "TPE2", "aART")
-                meta["album"] = _tag_value(tags, "album", "TALB", "©alb")
-                meta["composer"] = _tag_value(tags, "composer", "TCOM", "©wrt")
-                meta["author"] = _tag_value(tags, "author", "TCM", "writer", "©aut")
-                meta["narrator"] = _tag_value(tags, "narrator", "TCR", "readBy", "©narr")
-                meta["series"] = _tag_value(tags, "series", "TIT1", "series")
-                meta["series_index"] = _tag_value(tags, "series_index", "seriesindex", "TSI2")
-                meta["publisher"] = _tag_value(tags, "publisher", "TPUB", "©pub")
-                meta["genre"] = _tag_value(tags, "genre", "TCON", "©gen")
-                meta["isrc"] = _tag_value(tags, "isrc", "TSRC")
-                meta["asin"] = _tag_value(tags, "asin", "ASIN")
-                meta["isbn"] = _tag_value(tags, "isbn", "ISBN")
-                meta["description"] = _tag_value(tags, "description", "comment", "COMM", "desc", "©cmt")
-                meta["year"] = _parse_year(_tag_value(
-                    tags, "date", "year", "TYER", "TDRC", "©day"
-                ))
-                meta["track_no"] = _parse_track_number(_tag_value(
-                    tags, "tracknumber", "track", "TRCK", "trkn"
-                ))
-                meta["disc_no"] = _parse_track_number(_tag_value(
-                    tags, "discnumber", "disc", "TPOS", "disk"
-                ))
-                try:
-                    meta["duration_sec"] = int(getattr(audio.info, "length", 0) or 0)
-                except Exception:
-                    meta["duration_sec"] = 0
-                try:
-                    meta["bitrate"] = int(getattr(audio.info, "bitrate", 0) or 0)
-                except Exception:
-                    meta["bitrate"] = 0
-                pictures = _tag_value(tags, "APIC", "covr", "picture")
-                meta["has_cover"] = bool(pictures)
-        except Exception:
-            pass
-
-    if not meta["title"] or not meta["duration_sec"]:
-        probe = ffprobe_metadata(path)
-        tags = probe.get("tags") or {}
-        if tags:
-            meta["title"] = meta["title"] or _tag_value(tags, "title")
-            meta["artist"] = meta["artist"] or _tag_value(tags, "artist")
-            meta["album"] = meta["album"] or _tag_value(tags, "album")
-            meta["album_artist"] = meta["album_artist"] or _tag_value(
-                tags, "album_artist", "album artist")
-            meta["composer"] = meta["composer"] or _tag_value(tags, "composer")
-            meta["author"] = meta["author"] or _tag_value(tags, "author")
-            meta["narrator"] = meta["narrator"] or _tag_value(tags, "narrator", "readby")
-            meta["series"] = meta["series"] or _tag_value(tags, "series")
-            meta["publisher"] = meta["publisher"] or _tag_value(tags, "publisher")
-            meta["genre"] = meta["genre"] or _tag_value(tags, "genre")
-            meta["isrc"] = meta["isrc"] or _tag_value(tags, "isrc")
-            meta["asin"] = meta["asin"] or _tag_value(tags, "asin")
-            meta["isbn"] = meta["isbn"] or _tag_value(tags, "isbn")
-            meta["description"] = meta["description"] or _tag_value(tags, "description", "comment")
-            meta["year"] = meta["year"] or _parse_year(_tag_value(
-                tags, "date", "year"))
-            meta["track_no"] = meta["track_no"] or _parse_track_number(
-                _tag_value(tags, "track"))
-            meta["disc_no"] = meta["disc_no"] or _parse_track_number(
-                _tag_value(tags, "disc", "disc_number"))
-        meta["duration_sec"] = meta["duration_sec"] or probe.get("duration_sec", 0)
-        meta["bitrate"] = meta["bitrate"] or probe.get("bitrate", 0)
-        meta["codec"] = meta["codec"] or probe.get("codec", "")
-
-    fallback = parse_music_filename(path, parent, grandparent)
-    meta["title"] = meta["title"] or fallback["title"]
-    meta["artist"] = meta["artist"] or meta["album_artist"] or fallback["artist"]
-    meta["album"] = meta["album"] or fallback["album"]
-    meta["year"] = meta["year"] or fallback["year"]
-    meta["track_no"] = meta["track_no"] or fallback["track_no"]
-    try:
-        meta["file_size"] = os.path.getsize(path)
-    except OSError:
-        meta["file_size"] = 0
-    meta["isrc"] = re.sub(r"[^A-Z0-9]", "", str(meta["isrc"]).upper())
-    meta["asin"] = str(meta["asin"]).strip()
-    meta["isbn"] = re.sub(r"[^0-9Xx]", "", str(meta["isbn"]))
-    return meta
 
 
 def score_track_candidate(local, cand):
@@ -1276,23 +1096,6 @@ def spotify_access_token(cfg):
         return SPOTIFY_TOKEN["access_token"]
 
 
-def parse_spotify_tracks(payload):
-    items = ((payload or {}).get("tracks") or {}).get("items") or []
-    out = []
-    for item in items:
-        images = ((item.get("album") or {}).get("images") or [])
-        out.append({
-            "title": item.get("name", ""),
-            "artist": ", ".join(a.get("name", "") for a in item.get("artists") or []),
-            "album": (item.get("album") or {}).get("name", ""),
-            "duration_sec": int((item.get("duration_ms") or 0) / 1000),
-            "year": _parse_year((item.get("album") or {}).get("release_date", "")),
-            "url": (item.get("external_urls") or {}).get("spotify", ""),
-            "external_id": item.get("id", ""),
-            "artwork_url": images[0].get("url", "") if images else "",
-            "preview_url": item.get("preview_url", "") or "",
-        })
-    return out
 
 
 def spotify_track_search(local, cfg):
@@ -1315,111 +1118,51 @@ def spotify_track_search(local, cfg):
     return parse_spotify_tracks(payload)
 
 
-def parse_deezer_tracks(payload):
-    out = []
-    for item in (payload or {}).get("data") or []:
-        album = item.get("album") or {}
-        out.append({
-            "title": item.get("title", ""), "artist": (item.get("artist") or {}).get("name", ""),
-            "album": album.get("title", ""), "duration_sec": int(item.get("duration") or 0),
-            "year": _parse_year(album.get("release_date", "")),
-            "url": item.get("link", ""), "external_id": str(item.get("id", "")),
-            "artwork_url": album.get("cover_xl") or album.get("cover_big") or "",
-            "preview_url": item.get("preview", "") or "",
-            "isrc": item.get("isrc", ""),
-        })
-    return out
 
 
 def deezer_track_search(local):
     key = f"{normalise_title(local.get('artist',''))}|{normalise_title(local.get('title',''))}"
-    cached = lookup_cache("deezer", key, ttl=86400 * 14)
-    if cached is not None:
-        return cached
-    query = f'artist:"{local.get("artist","")}" track:"{local.get("title","")}"'
-    payload = http_json("https://api.deezer.com/search",
-                        params={"q": query, "limit": 5})
-    if payload is None:  # transient failure: retry next scan, don't cache []
-        return []
-    results = parse_deezer_tracks(payload)
-    lookup_cache_set("deezer", key, results)
-    return results
 
+    def fetch():
+        query = f'artist:"{local.get("artist","")}" track:"{local.get("title","")}"'
+        payload = http_json("https://api.deezer.com/search",
+                            params={"q": query, "limit": 5})
+        return parse_deezer_tracks(payload) if payload is not None else None
 
-def parse_itunes_songs(payload):
-    out = []
-    for item in (payload or {}).get("results") or []:
-        artwork = item.get("artworkUrl100", "").replace("100x100bb.jpg", "600x600bb.jpg")
-        out.append({
-            "title": item.get("trackName", ""), "artist": item.get("artistName", ""),
-            "album": item.get("collectionName", ""),
-            "duration_sec": int((item.get("trackTimeMillis") or 0) / 1000),
-            "year": _parse_year(item.get("releaseDate", "")),
-            "url": item.get("trackViewUrl", ""), "external_id": str(item.get("trackId", "")),
-            "artwork_url": artwork, "preview_url": item.get("previewUrl", "") or "",
-        })
-    return out
+    return PROVIDERS_CLIENT.cached("deezer", key, 86400 * 14, fetch)
 
 
 def itunes_track_search(local, cfg):
     key = f"{cfg.get('region','GB')}|{normalise_title(local.get('artist',''))}|{normalise_title(local.get('title',''))}"
-    cached = lookup_cache("itunes", key, ttl=86400 * 14)
-    if cached is not None:
-        return cached
-    payload = http_json(
-        "https://itunes.apple.com/search",
-        params={"term": f"{local.get('artist','')} {local.get('title','')}".strip(),
-                "entity": "song", "limit": 5,
-                "country": (cfg.get("spotify_market") or cfg.get("region") or "GB").upper()},
-    )
-    if payload is None:
-        return []
-    results = parse_itunes_songs(payload)
-    lookup_cache_set("itunes", key, results)
-    return results
 
+    def fetch():
+        payload = http_json(
+            "https://itunes.apple.com/search",
+            params={"term": f"{local.get('artist','')} {local.get('title','')}".strip(),
+                    "entity": "song", "limit": 5,
+                    "country": (cfg.get("spotify_market") or cfg.get("region") or "GB").upper()},
+        )
+        return parse_itunes_songs(payload) if payload is not None else None
 
-def parse_musicbrainz_recordings(payload):
-    out = []
-    for item in (payload or {}).get("recordings") or []:
-        credits = item.get("artist-credit") or []
-        artist = ""
-        if credits:
-            first = credits[0]
-            artist = first.get("name") or (first.get("artist") or {}).get("name", "")
-        isrcs = item.get("isrcs") or []
-        releases = item.get("releases") or []
-        out.append({
-            "title": item.get("title", ""), "artist": artist,
-            "album": (releases[0].get("title", "") if releases else ""),
-            "duration_sec": int((item.get("length") or 0) / 1000),
-            "year": _parse_year(item.get("first-release-date", "")),
-            "url": f"https://musicbrainz.org/recording/{item.get('id','')}",
-            "external_id": item.get("id", ""),
-            "isrc": isrcs[0] if isrcs else "",
-        })
-    return out
+    return PROVIDERS_CLIENT.cached("itunes", key, 86400 * 14, fetch)
 
 
 def musicbrainz_track_search(local):
     key = f"{normalise_title(local.get('artist',''))}|{normalise_title(local.get('title',''))}"
-    cached = lookup_cache("musicbrainz", key, ttl=86400 * 30)
-    if cached is not None:
-        return cached
-    query = f'recording:"{local.get("title","")}"'
-    if local.get("artist"):
-        query += f' AND artist:"{local["artist"]}"'
-    payload = http_json(
-        "https://musicbrainz.org/ws/2/recording/",
-        params={"query": query, "fmt": "json", "limit": 5},
-        headers={"User-Agent": "StreamCheck/2.0 (local-media checker)"},
-        timeout=15, retries=3,
-    )
-    if payload is None:
-        return []
-    results = parse_musicbrainz_recordings(payload)
-    lookup_cache_set("musicbrainz", key, results)
-    return results
+
+    def fetch():
+        query = f'recording:"{local.get("title","")}"'
+        if local.get("artist"):
+            query += f' AND artist:"{local["artist"]}"'
+        payload = http_json(
+            "https://musicbrainz.org/ws/2/recording/",
+            params={"query": query, "fmt": "json", "limit": 5},
+            headers={"User-Agent": "StreamCheck/2.0 (local-media checker)"},
+            timeout=15, retries=3,
+        )
+        return parse_musicbrainz_recordings(payload) if payload is not None else None
+
+    return PROVIDERS_CLIENT.cached("musicbrainz", key, 86400 * 30, fetch)
 
 
 def youtube_music_search(local, cfg):
@@ -1889,133 +1632,14 @@ def search_url(template, query):
 
 
 # ---------------- Audiobooks ----------------
-def clean_book_title(text):
-    text = re.sub(r"\[(?:unabridged|abridged)\]", "", str(text or ""), flags=re.I)
-    text = re.sub(r"\(\s*(unabridged|abridged)\s*\)", "", text, flags=re.I)
-    return re.sub(r"\s+", " ", text).strip(" -_")
 
 
-def parse_audiobook_folder_name(name):
-    """'Author - Series #2 Title' / 'Title (Author)' folder heuristics."""
-    text = clean_book_title(os.path.basename(str(name or "")))
-    series, index = "", ""
-    match = re.search(r"\(([^()]+?)(?:,?\s*#?(\d+(?:\.\d+)?))?\)\s*$", text)
-    if match and match.group(1) and len(match.group(1)) < 60:
-        series = match.group(1).strip()
-        index = match.group(2) or ""
-        text = text[:match.start()].strip()
-    return text, series, index
 
 
-def group_audiobooks(metas, scan_root=""):
-    """Group chapter files into one record per book (folder/album/single file)."""
-    by_parent = Counter(os.path.dirname(m["filepath"]) for m in metas)
-    groups = {}
-    for meta in metas:
-        path = meta["filepath"]
-        parent = os.path.dirname(path)
-        if meta.get("album") and meta.get("artist") and by_parent[parent] >= 1 \
-                and meta.get("asin"):
-            key = ("asin", meta["asin"])
-        elif by_parent[parent] >= 2:
-            key = ("dir", parent)
-        elif meta.get("album"):
-            key = ("album", normalise_title(meta.get("author") or meta.get("artist", "")),
-                   normalise_title(meta["album"]))
-        else:
-            key = ("file", path)
-        group = groups.setdefault(key, {
-            "files": [], "metas": [], "parent": parent,
-        })
-        group["files"].append(path)
-        group["metas"].append(meta)
-
-    books = []
-    root_abs = os.path.abspath(scan_root) if scan_root else ""
-    for group in groups.values():
-        metas = sorted(
-            group["metas"],
-            key=lambda m: (m.get("disc_no") or 0, m.get("track_no") or 0, m["filepath"].lower()),
-        )
-        first = metas[0]
-        parent = group["parent"]
-        title = first.get("album") or ""
-        author = first.get("author") or first.get("artist") or first.get("album_artist") or ""
-        narrator = first.get("narrator") or ""
-        series = first.get("series") or ""
-        series_index = first.get("series_index") or ""
-
-        if len(metas) == 1 and by_parent[parent] == 1:
-            # Single-file book: prefer embedded title over chapter-style names.
-            title = title or clean_book_title(first.get("title", ""))
-            if not author and os.path.abspath(parent) != root_abs:
-                cand = os.path.basename(parent)
-                if normalise_title(cand) != normalise_title(first.get("album", "")):
-                    author = cand
-        else:
-            folder_title, folder_series, folder_index = parse_audiobook_folder_name(parent)
-            title = clean_book_title(title) or folder_title
-            series = series or folder_series
-            series_index = series_index or folder_index
-            if not author:
-                grand = os.path.basename(os.path.dirname(parent))
-                if grand and os.path.abspath(os.path.dirname(parent)) != root_abs:
-                    author = grand
-            if not title:
-                title = os.path.basename(parent)
-
-        years = [m["year"] for m in metas if m.get("year")]
-        isbns = [m["isbn"] for m in metas if m.get("isbn")]
-        asins = [m["asin"] for m in metas if m.get("asin")]
-        books.append({
-            "title": clean_book_title(title), "author": author,
-            "narrator": narrator, "series": series, "series_index": series_index,
-            "publisher": first.get("publisher", ""),
-            "year": years[0] if years else 0,
-            "isbn": isbns[0] if isbns else "", "asin": asins[0] if asins else "",
-            "files": [m["filepath"] for m in metas],
-            "chapters": len(metas),
-            "duration_sec": sum(int(m.get("duration_sec") or 0) for m in metas),
-            "file_size": sum(int(m.get("file_size") or 0) for m in metas),
-            "description": first.get("description", ""),
-            "filepath": parent if len(metas) > 1 else metas[0]["filepath"],
-            "metas": metas,
-        })
-    return sorted(books, key=lambda b: (b["author"].lower(), b["title"].lower()))
 
 
-def chapter_gaps(book):
-    """Missing chapter numbers inferred from track tags / filenames."""
-    numbers = []
-    for path in book.get("files", []):
-        meta = next((m for m in book.get("metas", []) if m["filepath"] == path), {})
-        number = int(meta.get("track_no") or 0) or _parse_track_number(
-            os.path.basename(path))
-        if number:
-            numbers.append(number)
-    if len(numbers) < 2:
-        return []
-    present = set(numbers)
-    return [n for n in range(min(present), max(present) + 1) if n not in present]
 
 
-def parse_spotify_audiobooks(payload):
-    items = ((payload or {}).get("audiobooks") or {}).get("items") or []
-    out = []
-    for item in items:
-        images = item.get("images") or []
-        authors = item.get("authors") or []
-        out.append({
-            "title": item.get("name", ""),
-            "artist": authors[0].get("name", "") if authors else "",
-            "album": item.get("publisher", ""),
-            "url": (item.get("external_urls") or {}).get("spotify", ""),
-            "external_id": item.get("id", ""),
-            "artwork_url": images[0].get("url", "") if images else "",
-            "duration_sec": int((item.get("total_hours") or 0) * 3600)
-            + int((item.get("total_minutes") or 0) * 60),
-        })
-    return out
 
 
 def spotify_audiobook_search(book, cfg):
@@ -2034,78 +1658,36 @@ def spotify_audiobook_search(book, cfg):
     return parse_spotify_audiobooks(payload)
 
 
-def parse_google_books(payload):
-    out = []
-    for item in (payload or {}).get("items") or []:
-        info = item.get("volumeInfo") or {}
-        identifiers = {}
-        for entry in info.get("industryIdentifiers") or []:
-            identifiers[entry.get("type", "")] = entry.get("identifier", "")
-        out.append({
-            "title": info.get("title", ""), "artist": (info.get("authors") or [""])[0],
-            "publisher": info.get("publisher", ""),
-            "year": _parse_year(info.get("publishedDate", "")),
-            "url": item.get("selfLink", "") or info.get("infoLink", ""),
-            "info_url": info.get("infoLink", ""),
-            "external_id": item.get("id", ""),
-            "isbn13": identifiers.get("ISBN_13", ""), "isbn10": identifiers.get("ISBN_10", ""),
-            "artwork_url": ((info.get("imageLinks") or {}).get("thumbnail", "")
-                            .replace("http://", "https://")),
-            "description": info.get("description", ""),
-        })
-    return out
 
 
 def google_books_search(title, author="", isbn=""):
     cache_key = f"{normalise_title(author)}|{normalise_title(title)}|{isbn}"
-    cached = lookup_cache("google_books", cache_key, ttl=86400 * 30)
-    if cached is not None:
-        return cached
-    if isbn:
-        query = f"isbn:{isbn}"
-    elif author:
-        query = f'intitle:"{title}" inauthor:"{author}"'
-    else:
-        query = f'intitle:"{title}"'
-    payload = http_json("https://www.googleapis.com/books/v1/volumes",
-                        params={"q": query, "maxResults": 5})
-    if payload is None:
-        return []
-    results = parse_google_books(payload)
-    lookup_cache_set("google_books", cache_key, results)
-    return results
 
+    def fetch():
+        if isbn:
+            query = f"isbn:{isbn}"
+        elif author:
+            query = f'intitle:"{title}" inauthor:"{author}"'
+        else:
+            query = f'intitle:"{title}"'
+        payload = http_json("https://www.googleapis.com/books/v1/volumes",
+                            params={"q": query, "maxResults": 5})
+        return parse_google_books(payload) if payload is not None else None
 
-def parse_open_library(payload):
-    out = []
-    for doc in (payload or {}).get("docs") or []:
-        cover_id = doc.get("cover_i")
-        out.append({
-            "title": doc.get("title", ""),
-            "artist": (doc.get("author_name") or [""])[0],
-            "year": int(doc.get("first_publish_year") or 0),
-            "isbn": (doc.get("isbn") or [""])[0],
-            "external_id": doc.get("key", ""),
-            "url": f"https://openlibrary.org{doc.get('key','')}" if doc.get("key") else "",
-            "artwork_url": f"https://covers.openlibrary.org/b/id/{cover_id}-L.jpg" if cover_id else "",
-        })
-    return out
+    return PROVIDERS_CLIENT.cached("google_books", cache_key, 86400 * 30, fetch)
 
 
 def open_library_search(title, author=""):
     cache_key = f"{normalise_title(author)}|{normalise_title(title)}"
-    cached = lookup_cache("open_library", cache_key, ttl=86400 * 30)
-    if cached is not None:
-        return cached
-    params = {"title": title, "limit": 5}
-    if author:
-        params["author"] = author
-    payload = http_json("https://openlibrary.org/search.json", params=params)
-    if payload is None:
-        return []
-    results = parse_open_library(payload)
-    lookup_cache_set("open_library", cache_key, results)
-    return results
+
+    def fetch():
+        params = {"title": title, "limit": 5}
+        if author:
+            params["author"] = author
+        payload = http_json("https://openlibrary.org/search.json", params=params)
+        return parse_open_library(payload) if payload is not None else None
+
+    return PROVIDERS_CLIENT.cached("open_library", cache_key, 86400 * 30, fetch)
 
 
 def score_book_candidate(title, author, year, cand):
@@ -2195,177 +1777,29 @@ def match_audiobook(book, cfg):
 
 
 # ---------------- Comics ----------------
-def parse_comic_filename(filename, parent=""):
-    stem = os.path.splitext(os.path.basename(filename))[0]
-    year = _parse_year(stem)
-    series_match = re.search(
-        r"^(.*?)\s*(?:#|no\.?\s*|issue\s*)(\d+(?:\.\d+)?)\b", stem, flags=re.I)
-    volume = 0
-    if not series_match:
-        vol_match = re.search(r"^(.*?)\s*(?:v\.?|vol\.?|volume)\s*(\d+)\b", stem, flags=re.I)
-        if vol_match:
-            series = vol_match.group(1).strip(" -_")
-            volume = int(vol_match.group(2))
-            issue = ""
-            rest = stem[vol_match.end():]
-            num_match = re.search(r"#?(\d+(?:\.\d+)?)", rest)
-            issue = num_match.group(1) if num_match else ""
-        else:
-            series, issue = stem.strip(" -_"), ""
-    else:
-        series, issue = series_match.group(1).strip(" -_"), series_match.group(2)
-    series = re.sub(r"\s+", " ", re.sub(r"[._]+", " ", series)).strip(" -_()")
-    series = re.sub(r"\b(19|20)\d{2}\b.*$", "", series).strip(" -_()")
-    if not series:
-        series = parent
-    return {"series": series, "number": issue, "volume": volume, "year": year}
 
 
-def parse_comicinfo_xml(xml_bytes):
-    info = {}
-    try:
-        root = ET.fromstring(xml_bytes)
-    except Exception:
-        return info
-    for node in root:
-        info[node.tag] = (node.text or "").strip()
-    return info
 
 
-def read_comic_metadata(path):
-    ext = os.path.splitext(path)[1].lower()
-    meta = {
-        "filepath": path, "series": "", "number": "", "volume": 0,
-        "issue_title": "", "writer": "", "penciller": "", "publisher": "",
-        "year": 0, "genre": "", "isbn": "", "language": "", "page_count": 0,
-        "format": ext.lstrip(".").upper(),
-    }
-    parent = os.path.basename(os.path.dirname(os.path.abspath(path)))
-    parsed = parse_comic_filename(path, parent)
-    meta.update({
-        "series": parsed["series"], "number": parsed["number"],
-        "volume": parsed["volume"], "year": parsed["year"],
-    })
-
-    if ext in (".cbz", ".epub"):
-        try:
-            with zipfile.ZipFile(path) as archive:
-                names = archive.namelist()
-                if ext == ".cbz":
-                    meta["page_count"] = sum(
-                        1 for n in names
-                        if n.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif")))
-                    comicinfo = next((n for n in names if n.lower().endswith("comicinfo.xml")), "")
-                    if comicinfo:
-                        info = parse_comicinfo_xml(archive.read(comicinfo))
-                        meta["series"] = info.get("Series") or meta["series"]
-                        meta["number"] = info.get("Number") or meta["number"]
-                        try:
-                            meta["volume"] = int(info.get("Volume") or meta["volume"] or 0)
-                        except ValueError:
-                            pass
-                        meta["issue_title"] = info.get("Title", "")
-                        meta["writer"] = info.get("Writer", "")
-                        meta["penciller"] = info.get("Penciller", "")
-                        meta["publisher"] = info.get("Publisher", "")
-                        meta["genre"] = info.get("Genre", "")
-                        meta["language"] = info.get("LanguageISO", "")
-                        meta["isbn"] = re.sub(r"[^0-9Xx]", "", info.get("GTIN", ""))
-                        meta["year"] = _parse_year(
-                            info.get("Year", "") + info.get("Month", "")) or meta["year"]
-                        if info.get("PageCount", "").isdigit():
-                            meta["page_count"] = int(info["PageCount"])
-                else:  # epub: minimal OPF read
-                    container_name = next(
-                        (n for n in names if n.lower().endswith("container.xml")), "")
-                    opf_name = ""
-                    if container_name:
-                        try:
-                            root = ET.fromstring(archive.read(container_name))
-                            for node in root.iter():
-                                if node.tag.lower().endswith("rootfile"):
-                                    opf_name = node.get("full-path", "")
-                                    break
-                        except Exception:
-                            opf_name = ""
-                    if not opf_name:
-                        opf_name = next((n for n in names if n.lower().endswith(".opf")), "")
-                    if opf_name:
-                        try:
-                            root = ET.fromstring(archive.read(opf_name))
-                            ns = {"dc": "http://purl.org/dc/elements/1.1/"}
-                            title = root.findtext(".//dc:title", namespaces=ns)
-                            creator = root.findtext(".//dc:creator", namespaces=ns)
-                            publisher = root.findtext(".//dc:publisher", namespaces=ns)
-                            date = root.findtext(".//dc:date", namespaces=ns)
-                            meta["issue_title"] = (title or "").strip()
-                            meta["writer"] = (creator or "").strip()
-                            meta["publisher"] = (publisher or "").strip()
-                            meta["year"] = _parse_year(date or "")
-                            for ident in root.findall(".//dc:identifier", namespaces=ns):
-                                text = re.sub(r"[^0-9Xx]", "", ident.text or "")
-                                if len(text) in (10, 13):
-                                    meta["isbn"] = text
-                                    break
-                        except Exception:
-                            pass
-                    meta["page_count"] = len([n for n in names if n.lower().endswith((".xhtml", ".html"))])
-        except (OSError, zipfile.BadZipFile):
-            pass
-    elif ext == ".pdf":
-        try:
-            from pypdf import PdfReader  # optional dependency
-            reader = PdfReader(path)
-            meta["page_count"] = len(reader.pages)
-            info = reader.metadata or {}
-            meta["issue_title"] = str(info.get("/Title") or "")
-            meta["writer"] = str(info.get("/Author") or "")
-        except Exception:
-            pass
-
-    if not meta["series"]:
-        meta["series"] = parent
-    try:
-        meta["file_size"] = os.path.getsize(path)
-    except OSError:
-        meta["file_size"] = 0
-    return meta
 
 
-def parse_comicvine_issues(payload):
-    out = []
-    for item in (payload or {}).get("results") or []:
-        volume = item.get("volume") or {}
-        out.append({
-            "title": item.get("name", ""), "series": volume.get("name", ""),
-            "number": str(item.get("issue_number", "")),
-            "publisher": (item.get("publisher") or {}).get("name", ""),
-            "year": _parse_year(item.get("cover_date", "") or item.get("store_date", "")),
-            "url": item.get("site_detail_url", ""),
-            "external_id": str(item.get("id", "")),
-            "artwork_url": (item.get("image") or {}).get("original_url", ""),
-        })
-    return out
 
 
 def comicvine_search(series, number, api_key):
     if not api_key:
         return []
     cache_key = f"{normalise_title(series)}|{number}"
-    cached = lookup_cache("comicvine", cache_key, ttl=86400 * 7)
-    if cached is not None:
-        return cached
-    payload = http_json(
-        "https://comicvine.gamespot.com/api/issues/",
-        params={"api_key": api_key, "format": "json",
-                "filter": f"name:{series}", "resources": "issue", "limit": 5},
-        headers={"User-Agent": "StreamCheck/2.0"},
-    )
-    if payload is None:
-        return []
-    results = parse_comicvine_issues(payload)
-    lookup_cache_set("comicvine", cache_key, results)
-    return results
+
+    def fetch():
+        payload = http_json(
+            "https://comicvine.gamespot.com/api/issues/",
+            params={"api_key": api_key, "format": "json",
+                    "filter": f"name:{series}", "resources": "issue", "limit": 5},
+            headers={"User-Agent": "StreamCheck/2.0"},
+        )
+        return parse_comicvine_issues(payload) if payload is not None else None
+
+    return PROVIDERS_CLIENT.cached("comicvine", cache_key, 86400 * 7, fetch)
 
 
 def match_comic(meta, cfg):

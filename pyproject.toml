@@ -28,7 +28,7 @@ dependencies = [
 streamcheck-web = "StreamCheckWeb:cli"
 
 [tool.setuptools]
-py-modules = ["StreamCheckWeb", "streamcheck_core", "streamcheck_db"]
+py-modules = ["StreamCheckWeb", "streamcheck_core", "streamcheck_db", "streamcheck_metadata", "streamcheck_providers"]
 
 [tool.setuptools.package-dir]
 "" = "source"

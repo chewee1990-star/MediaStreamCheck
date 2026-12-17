@@ -1,5 +1,4 @@
 """Automated API tests for StreamCheckWeb. Run: py -3.11 test_streamcheck_web.py"""
-import io
 import json
 import os
 import sys
@@ -158,11 +157,12 @@ class WebApiTests(unittest.TestCase):
             web.tvmaze_lookup, web.engine._request_with_retry = old_tv, old_req
 
     def test_18_music_filename_parsing(self):
-        parsed = web.parse_music_filename("01 - Daft Punk - One More Time.mp3")
+        from streamcheck_metadata import parse_music_filename
+        parsed = parse_music_filename("01 - Daft Punk - One More Time.mp3")
         self.assertEqual(parsed["track_no"], 1)
         self.assertEqual(parsed["artist"], "Daft Punk")
         self.assertEqual(parsed["title"], "One More Time")
-        parsed = web.parse_music_filename("Some Artist - Some Song.flac")
+        parsed = parse_music_filename("Some Artist - Some Song.flac")
         self.assertEqual(parsed["artist"], "Some Artist")
 
     def test_19_music_scoring_and_providers(self):
@@ -497,7 +497,6 @@ class WebApiTests(unittest.TestCase):
             web.engine.validate_api_key = old_validate
 
     def test_34_typed_sse_and_logging(self):
-        import logging
         from logging.handlers import RotatingFileHandler
         self.assertTrue(any(isinstance(h, RotatingFileHandler)
                             for h in web.logger.handlers))
