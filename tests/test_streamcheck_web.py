@@ -40,11 +40,11 @@ class WebApiTests(unittest.TestCase):
 
     def test_03_config_persist(self):
         current = self.client.get("/api/config").get_json()
-        current["currency"] = "$"
+        current["region"] = "US"
         r = self.client.post("/api/config", json=current)
         self.assertEqual(r.status_code, 200)
         with open(core.CONFIG_PATH, encoding="utf-8") as fh:
-            self.assertEqual(json.load(fh)["currency"], "$")
+            self.assertEqual(json.load(fh)["region"], "US")
         current["currency"] = "£"
         self.client.post("/api/config", json=current)
 
@@ -60,7 +60,7 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("entries", r.get_json())
 
     def test_06_results_and_analysis(self):
-        for path in ("/api/results", "/api/optimizer", "/api/shows", "/api/health"):
+        for path in ("/api/results", "/api/shows", "/api/health"):
             r = self.client.get(path)
             self.assertEqual(r.status_code, 200, path)
 
@@ -1106,6 +1106,27 @@ class WebApiTests(unittest.TestCase):
                    encoding="utf-8").read()
         self.assertIn("/api/status", js)  # poll fallback keeps UI fresh
         self.assertIn("scanProgressLine", tpl)
+
+    def test_59_optimizer_removed_and_counter_reset(self):
+        # Optimizer feature is gone: no route, no UI hooks.
+        r = self.client.get("/api/optimizer")
+        self.assertEqual(r.status_code, 404)
+        js = open(os.path.join(ROOT, "source", "static", "app.js"),
+                  encoding="utf-8").read()
+        tpl = open(os.path.join(ROOT, "source", "templates", "index.html"),
+                   encoding="utf-8").read()
+        css = open(os.path.join(ROOT, "source", "static", "app.css"),
+                   encoding="utf-8").read()
+        self.assertNotIn("showOptimizer", js)
+        self.assertNotIn("optimizeBtn", tpl)
+        self.assertNotIn("priceRows", tpl)
+        # Progress text wraps inside its box instead of overflowing.
+        self.assertIn("#scanProgressLine", css)
+        self.assertIn("overflow-wrap: anywhere", css)
+        # Process counter resets to 0 (regression: 1291/1113 overflow).
+        src = open(os.path.join(ROOT, "source", "StreamCheckWeb.py"),
+                   encoding="utf-8").read()
+        self.assertIn("current=0, total=len(units)", src)
 
 
 if __name__ == "__main__":

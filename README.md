@@ -104,7 +104,7 @@ Alternatively install as a package: `py -3.11 -m pip install .` provides the
 
 ### Library types (web UI, Library selector in the sidebar)
 
-- **Films & TV** â€” TMDb availability, optimizer, Shows with missing-episode checks
+- **Films & TV** â€” TMDb availability, Shows with missing-episode checks
 - **Music** â€” MP3/FLAC/OGG/M4A/â€¦ tracks (tags via mutagen, ffprobe and filename
   fallbacks) checked against Spotify (needs Client ID/Secret), YouTube Music
   (ytmusicapi, YouTube API key, or a search link), Deezer, Apple Music/iTunes
@@ -127,7 +127,7 @@ registry (`run_providers` in `StreamCheckWeb.py`): each service (Spotify,
 Deezer, Audible, Kindle, ComicVine, …) is a registered plugin, and the
 frontend renders every library from one config-driven view definition.
 
-- Optimizer (cost/budget/cancel impact), Shows/Albums/Series grouping,
+- Shows/Albums/Series grouping,
   Library health dashboard (incl. confidence histogram)
 - CSV / JSON / XLSX / M3U playlist export
 
@@ -146,7 +146,7 @@ for cross-checking.
 
 ## Versioning
 
-Current version: **3.0.1**. Whenever changes are made, increment the version
+Current version: **3.0.2**. Whenever changes are made, increment the version
 minor (features) or patch (fixes), updating both `pyproject.toml` and the
 sidebar version label in `source\templates\index.html`. When the version
 increments, also create a snapshot subfolder in the project root named

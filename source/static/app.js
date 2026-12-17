@@ -464,7 +464,8 @@ function updateScanPanel(s) {
         const secs = Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
         elapsed = ` · ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
       }
-      line.textContent = `${stageLabel} · ${s.current || 0}/${s.total || "…"} · ${s.filename || ""}${elapsed}`;
+      const shownCurrent = s.total ? Math.min(s.current || 0, s.total) : s.current || 0;
+      line.textContent = `${stageLabel} · ${shownCurrent}/${s.total || "…"} · ${s.filename || ""}${elapsed}`;
     } else if (s.finished) {
       line.textContent = `Last scan finished ${String(s.finished).slice(11, 19)}`;
     } else {
@@ -482,7 +483,6 @@ function applyLibraryKind(reload = true) {
   $("audiobookCard").style.display = k === "audiobook" ? "block" : "none";
   $("comicCard").style.display = k === "comic" ? "block" : "none";
   $("tmdbCard").style.display = k === "video" ? "block" : "none";
-  $("optimizeBtn").style.display = k === "comic" ? "none" : "inline-block";
   const showsLabel =
     $("showsBtn").querySelector(".rail-label") || $("showsBtn");
   showsLabel.textContent = {
@@ -511,7 +511,6 @@ function applyLibraryKind(reload = true) {
     .map((t) => `<option>${t}</option>`)
     .join("");
   renderHead();
-  renderPrices();
   if (reload) loadResults();
 }
 async function api(path, opts = {}) {
@@ -579,9 +578,6 @@ async function loadConfig() {
     region: "region",
     workers: "workers",
     exclude: "exclude_keywords",
-    currency: "currency",
-    budget: "budget",
-    maxServices: "optimizer_max_services",
     omdbKey: "omdb_key",
     reviewThreshold: "review_threshold",
     thetvdbKey: "thetvdb_key",
@@ -662,7 +658,6 @@ async function loadConfig() {
       if (el) el.placeholder = "Set via environment variable";
     }
   }
-  renderPrices();
 }
 function collectConfig() {
   return {
@@ -704,11 +699,6 @@ function collectConfig() {
     opensubtitles_key: $("osKey").value,
     requests_per_minute: parseInt($("reqPerMin").value || 60),
     review_threshold: parseInt($("reviewThreshold").value || 70),
-    currency: $("currency").value,
-    budget: $("budget").value,
-    optimizer_max_services: parseInt($("maxServices").value),
-    service_prices: collectPrices(),
-    must_keep_services: mustKeep(),
     theme: themeMode,
     my_subscriptions: config.my_subscriptions || [],
     subscriptions_only: !!config.subscriptions_only,
@@ -726,46 +716,6 @@ async function saveConfig() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(collectConfig()),
   });
-}
-function collectPrices() {
-  const o = {};
-  document.querySelectorAll("[data-price]").forEach((i) => {
-    if (i.value) o[i.dataset.price] = parseFloat(i.value) || 0;
-  });
-  return o;
-}
-function mustKeep() {
-  return [...document.querySelectorAll("[data-must].active")].map(
-    (b) => b.dataset.must,
-  );
-}
-function renderPrices() {
-  const w = $("priceRows");
-  const svc = [
-    ...new Set([
-      ...(knownServices || []),
-      ...rows.flatMap((r) => r.streaming_names || []),
-    ]),
-  ].sort();
-  w.innerHTML =
-    '<div class="muted" style="font-size:11px;margin:8px 0 4px">Monthly prices</div>' +
-    svc
-      .map(
-        (s) =>
-          `<div class="row"><label>${esc(s)}</label><input type="text" data-price="${esc(s)}" value="${config.service_prices?.[s] ?? ""}" placeholder="0.00"></div>`,
-      )
-      .join("") +
-    '<div class="muted" style="font-size:11px;margin:8px 0 4px">Must-keep</div><div class="chips">' +
-    svc
-      .map(
-        (s) =>
-          `<button class="chip ${(config.must_keep_services || []).includes(s) ? "active" : ""}" data-must="${esc(s)}">${esc(s)}</button>`,
-      )
-      .join("") +
-    "</div>";
-  w.querySelectorAll("[data-must]").forEach(
-    (b) => (b.onclick = () => b.classList.toggle("active")),
-  );
 }
 async function loadResults(reset = true) {
   if (reset) page = 0;
@@ -1961,17 +1911,6 @@ function closeModal() {
 $("overlay").onclick = (e) => {
   if (e.target === $("overlay")) closeModal();
 };
-async function showOptimizer() {
-  await saveConfig();
-  const d = await api("/api/optimizer?library=" + libraryKind);
-  showModal(
-    "Subscription optimizer",
-    `<p class="muted">${d.streaming} streaming titles · ${d.currency}${d.cost.toFixed(2)}/mo · covers ${d.covered} (${d.percent.toFixed(1)}%)</p>
- <h3 style="color:var(--primary);font-size:12px">RECOMMENDED</h3>${d.picks.map((p, i) => `<div class="stat" style="margin-bottom:8px"><b>${i + 1}. ${esc(p.name)}</b> +${p.gain} titles · ${d.currency}${p.price.toFixed(2)}/mo</div>`).join("") || '<p class="muted">None</p>'}
- <h3 style="color:var(--primary);font-size:12px;margin-top:16px">CANCEL IMPACT</h3>${d.cancel.map((c) => `<p>${esc(c.name)} — lose <b>${c.exclusive}</b> unique titles; save <b>${d.currency}${c.price.toFixed(2)}</b>/mo</p>`).join("")}
- <h3 style="color:var(--primary);font-size:12px;margin-top:16px">BEST VALUE</h3>${d.services.map((s) => `<p>${esc(s.name)} — ${s.count} titles · ${d.currency}${s.price.toFixed(2)}/mo · <b>${d.currency}${s.cost_per.toFixed(3)}/title</b></p>`).join("")}`,
-  );
-}
 async function showShows() {
   if (libraryKind !== "video") {
     const d = await api("/api/shows?library=" + libraryKind);
@@ -2513,17 +2452,20 @@ function renderErrors(s) {
 }
 function applyState(s) {
   lastState = s;
-  const pct = s.total ? Math.round((s.current / s.total) * 100) : 0;
+  const pct = s.total
+    ? Math.min(100, Math.round(((s.current || 0) / s.total) * 100))
+    : 0;
   $("progressBar").style.width = pct + "%";
   $("status").textContent = s.scanning
-    ? `${s.message} — ${s.current}/${s.total} ${s.filename}`
+    ? s.total
+      ? `${s.message} — ${Math.min(s.current || 0, s.total)}/${s.total} ${s.filename || ""}`
+      : `${s.message}${s.filename ? ` — ${s.filename}` : ""}`
     : s.message + (s.next_schedule ? ` · next scan ${s.next_schedule}` : "");
   renderErrors(s);
   if (!s.scanning && $("scanBtn").textContent === "Cancel Scan") {
     $("scanBtn").textContent = scanLabel();
     $("scanBtn").onclick = doScan;
     $("pauseBtn").style.display = "none";
-    renderPrices();
     loadResults();
   }
   if (s.services) {
@@ -2908,7 +2850,6 @@ $("importKeysFile").onchange = async (e) => {
 };
 $("browseBtn").onclick = () => browse();
 $("serverBtn").onclick = showServer;
-$("optimizeBtn").onclick = showOptimizer;
 $("showsBtn").onclick = showShows;
 $("healthBtn").onclick = showHealth;
 $("analyserBtn").onclick = showAnalyser;
@@ -3044,9 +2985,6 @@ document.querySelectorAll("th[data-s]").forEach(
   "osKey",
   "reqPerMin",
   "reviewThreshold",
-  "currency",
-  "budget",
-  "maxServices",
   "spotifyId",
   "spotifySecret",
   "spotifyMarket",

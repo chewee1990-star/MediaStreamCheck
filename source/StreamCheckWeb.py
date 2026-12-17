@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "3.0.1"
+APP_VERSION = "3.0.2"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -222,11 +222,6 @@ class Settings:
     offline: bool = False
     exclude_keywords: str = core.DEFAULT_EXCLUSIONS
     enrich_details: bool = True
-    currency: str = "£"
-    service_prices: dict = field(default_factory=dict)
-    budget: object = ""
-    must_keep_services: list = field(default_factory=list)
-    optimizer_max_services: int = 6
     theme: str = "Dark"
     use_tvmaze: bool = True
     use_anilist: bool = False
@@ -275,7 +270,6 @@ class Settings:
                 return default
 
         self.workers = clamp(self.workers, 4, 1, 8)
-        self.optimizer_max_services = clamp(self.optimizer_max_services, 6, 1, 12)
         self.review_threshold = clamp(self.review_threshold, 70, 0, 100)
         self.requests_per_minute = max(1, clamp(self.requests_per_minute, 60, 1, 3600))
         if self.theme not in ("Dark", "Light", "Glass", "Industrial", "Blueprint", "System"):
@@ -289,11 +283,6 @@ class Settings:
         for attr in ("region", "spotify_market"):
             value = str(getattr(self, attr) or "GB").strip().upper()
             setattr(self, attr, value if len(value) == 2 else "GB")
-        if self.budget not in ("", None):
-            try:
-                float(self.budget)
-            except (TypeError, ValueError):
-                self.budget = ""
         if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(self.schedule_time or "")):
             self.schedule_time = "03:00"
         for name in ("offline", "enrich_details", "use_tvmaze", "use_anilist",
@@ -2752,14 +2741,17 @@ def scan_pipeline(adapter, cfg):
         with STATE_LOCK:
             STATE["stage"] = "prepare"
             STATE.update(
-                current=len(files), total=len(files),
+                current=len(files),
                 message=f"Found {len(files)} file(s) — preparing…")
         publish_state()
         units = adapter.prepare(files, cfg)
         with STATE_LOCK:
             STATE["stage"] = "process"
         with STATE_LOCK:
-            STATE.update(total=len(units), message=f"Processing {len(units)} file(s)")
+            # current counted *found* files during collect; reset so the
+            # process counter runs 0..len(units), never past the total.
+            STATE.update(current=0, total=len(units),
+                         message=f"Processing {len(units)} file(s)")
         publish_state()
         rows = []
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -3127,88 +3119,6 @@ def all_services(rows=None):
     for row in (rows if rows is not None else engine.all_results):
         names.update(row.get("provider_names", []))
     return sorted(names)
-
-
-def optimizer_data(cfg, rows=None):
-    if rows is None:
-        rows = rows_for_kind(normalise_kind(cfg)) if cfg.get("library_kind") else engine.all_results
-    services = {}
-    for index, row in enumerate(rows):
-        for name in set(row.get("streaming_names", [])):
-            services.setdefault(name, set()).add(index)
-    streaming = sum(1 for r in rows if r.get("streaming_names"))
-    denom = streaming or 1
-    prices = cfg.get("service_prices", {})
-    currency = cfg.get("currency", "£")
-    budget = cfg.get("budget")
-    try:
-        budget = float(budget) if budget not in ("", None) else None
-    except (TypeError, ValueError):
-        budget = None
-    must = [s for s in cfg.get("must_keep_services", []) if s in services]
-    max_services = _cfg_int(cfg, "optimizer_max_services", 6, 1, 12)
-
-    picks = list(must)
-    uncovered = {i for i, r in enumerate(rows) if r.get("streaming_names")}
-    for name in picks:
-        uncovered -= services[name]
-    remaining = budget
-    if remaining is not None:
-        remaining -= sum(float(prices.get(s, 0) or 0) for s in picks)
-    while len(picks) < max_services and uncovered:
-        best, best_score = None, None
-        for name in services:
-            if name in picks:
-                continue
-            gain = len(services[name] & uncovered)
-            if not gain:
-                continue
-            price = float(prices.get(name, 0) or 0)
-            if remaining is not None and price > remaining + 1e-9:
-                continue
-            score = (gain / price) if price > 0 else float("inf")
-            if best_score is None or (gain, score) > best_score:
-                best, best_score = name, (gain, score)
-        if not best:
-            break
-        picks.append(best)
-        uncovered -= services[best]
-        if remaining is not None:
-            remaining -= float(prices.get(best, 0) or 0)
-
-    covered = set()
-    incremental = []
-    for name in picks:
-        incremental.append({
-            "name": name, "gain": len(services[name] - covered),
-            "price": float(prices.get(name, 0) or 0),
-        })
-        covered |= services[name]
-    cancel = []
-    for name in picks:
-        others = set()
-        for other in picks:
-            if other != name:
-                others |= services[other]
-        cancel.append({
-            "name": name, "exclusive": len(services[name] - others),
-            "price": float(prices.get(name, 0) or 0),
-        })
-    ranking = []
-    for name, idxs in sorted(services.items(), key=lambda kv: -len(kv[1])):
-        price = float(prices.get(name, 0) or 0)
-        ranking.append({
-            "name": name, "count": len(idxs), "percent": len(idxs) / denom * 100,
-            "price": price, "cost_per": price / len(idxs) if idxs else 0,
-        })
-    covered_count = streaming - len(uncovered)
-    return {
-        "services": ranking, "picks": incremental, "cancel": cancel,
-        "currency": currency, "budget": budget, "must": must,
-        "streaming": streaming, "covered": covered_count,
-        "percent": covered_count / denom * 100,
-        "cost": sum(p["price"] for p in incremental),
-    }
 
 
 def grouped_data(kind, cfg=None):
@@ -5023,11 +4933,6 @@ def open_item():
         return jsonify({"ok": True})
     except Exception as exc:
         return jsonify({"ok": False, "message": str(exc)}), 400
-
-
-@app.route("/api/optimizer")
-def optimizer():
-    return jsonify(optimizer_data(load_config(), rows_for_kind(requested_kind())))
 
 
 @app.route("/api/shows")

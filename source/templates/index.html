@@ -414,22 +414,6 @@
                 finishes</label
               >
             </div>
-            <div class="card">
-              <h2>Optimizer</h2>
-              <div class="row">
-                <label>Currency</label
-                ><input id="currency" type="text" value="£" />
-              </div>
-              <div class="row">
-                <label>Budget</label
-                ><input id="budget" type="text" placeholder="blank = none" />
-              </div>
-              <div class="row">
-                <label>Max svcs</label
-                ><input id="maxServices" type="number" value="6" min="1" />
-              </div>
-              <div id="priceRows"></div>
-            </div>
           <div class="card" id="scanPanelCard">
               <h2>Scan progress</h2>
               <ol class="scan-stages">
@@ -508,10 +492,6 @@
             </div>
             <div class="rail-group">
               <h3>Utilities</h3>
-              <button class="rail-item" id="optimizeBtn" type="button">
-                <span class="rail-icon" aria-hidden="true">⚡</span
-                ><span class="rail-label">Optimize…</span>
-              </button>
               <button class="rail-item" id="healthBtn" type="button">
                 <span class="rail-icon" aria-hidden="true">✚</span
                 ><span class="rail-label">Health</span>
@@ -549,7 +529,7 @@
                 ><span class="rail-label">Shortcuts</span>
               </button>
               <span class="muted rail-label" id="appVersion"
-                >StreamCheck v3.0.1</span
+                >StreamCheck v3.0.2</span
               >
             </div>
           </nav>
