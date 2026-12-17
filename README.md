@@ -133,6 +133,16 @@ frontend renders every library from one config-driven view definition.
 
 Run `py -3.11 RUN.py tests` after any change to confirm the API still works.
 
+## Versioning
+
+Current version: **2.1.0**. Whenever changes are made, increment the version
+minor (features) or patch (fixes), updating both `pyproject.toml` and the
+sidebar version label in `source\templates\index.html`. When the version
+increments, also create a snapshot subfolder in the project root named
+`v<major.minor>\` (e.g. `v2.1\`) containing a copy of the updated project
+(excluding `.git\`, `data\`, caches and previous `v*` snapshots). Snapshot
+folders are local copies and are git-ignored.
+
 
 
 

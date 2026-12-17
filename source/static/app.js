@@ -1175,6 +1175,7 @@ function bindQueueUI() {
       loadResults();
     };
   }
+  decorateHelpButtons($("bulkBar"));
   bindKeyboard();
 }
 function showShortcuts() {
@@ -1397,6 +1398,25 @@ function offersForRow(r) {
     });
   return offers;
 }
+function mediaPlayerHtml(r) {
+  const p = String(r.filepath || "");
+  const ext = p.includes(".") ? p.split(".").pop().toLowerCase() : "";
+  const src = "/api/media?path=" + encodeURIComponent(p);
+  if (["mp3", "m4a", "aac", "ogg", "opus", "wav", "flac"].includes(ext))
+    return `<audio class="player" controls preload="metadata" src="${esc(src)}"></audio>
+  <p class="muted player-note">Preview the actual file before deciding.</p>`;
+  if (["mp4", "webm", "mov", "m4v", "mkv", "avi"].includes(ext))
+    return `<video class="player" controls preload="metadata" src="${esc(src)}"></video>
+  <p class="muted player-note">${
+    ext === "mkv" || ext === "avi"
+      ? "Some MKV/AVI files can't play in the browser — use Open Folder if nothing plays."
+      : "Preview the actual file before deciding."
+  }</p>`;
+  if (ext === "pdf")
+    return `<embed class="player-doc" src="${esc(src)}" type="application/pdf">
+  <p class="muted player-note">PDF preview — page through the comic before deciding.</p>`;
+  return "";
+}
 function localCardHtml(r) {
   const v = LIBRARY_VIEWS[libraryKind];
   const art = proxyArt(v.artwork(r));
@@ -1421,8 +1441,9 @@ function localCardHtml(r) {
   ];
   if (ids) fields.push(["IDs", esc(ids)]);
   return `<div class="insp-card"><h3>Local file</h3>
+  ${mediaPlayerHtml(r)}
   ${art ? `<img src="${esc(art)}" alt="" style="width:100%;border-radius:10px;margin-bottom:10px">` : ""}
-  <p class="mono" style="font-size:12px;overflow-wrap:anywhere">${esc(r.filepath)}</p>
+  <p class="mono file-path" title="${esc(r.filepath)}">${esc(r.filepath)}</p>
   <button class="btn sm ghost" id="inspCopy">Copy path</button>
   <dl class="kv" style="margin-top:10px">
   ${fields.map((f) => `<dt>${esc(f[0])}</dt><dd>${f[1]}</dd>`).join("")}
@@ -1493,10 +1514,56 @@ function errorCause(r) {
     ];
   return [p || "This item could not be checked.", false];
 }
+const HELP_TEXT = {
+  inspConfirm:
+    "Record the selected candidate as the confirmed match for this file. The choice is remembered on later rescans.",
+  inspWrong:
+    "Reject the selected candidate — it will not be offered again for this file.",
+  inspSkip: "Move to the next item without deciding.",
+  inspKeep:
+    "Lock this file as Keep Local. It will never be marked Safe to Delete, even if it later appears on a service you subscribe to.",
+  inspUnlock:
+    "Remove the Keep Local lock so streaming availability decides the verdict again.",
+  inspQuarantine:
+    "Move the file into the quarantine folder. Nothing is permanently deleted — Undo restores it.",
+  inspRematch: "Open manual re-match search for this file.",
+  inspFolder: "Open this file in your file manager.",
+  inspFolderBtn: "Open this file's folder in your file manager.",
+  inspFolder2: "Open this file's folder in your file manager.",
+  inspRecheck: "Re-check this file against providers now, bypassing cached results.",
+  inspRecheck2: "Re-check this file against providers now, bypassing cached results.",
+  inspRetry: "Try checking this file against providers again.",
+  inspWizard: "Open the setup wizard to add the missing API credentials.",
+  inspManual: "Open manual search/clear-match options for this file.",
+  inspCopy: "Copy the full file path to the clipboard.",
+  bulkConfirmBtn: "Confirm matches for all ticked items.",
+  bulkKeepBtn: "Lock all ticked items as Keep Local.",
+  bulkExportBtn: "Download a CSV of the ticked items.",
+  bulkRecheckBtn: "Re-check all ticked items against providers now.",
+  bulkQuarantineBtn:
+    "Move all ticked files to quarantine after a dry-run confirmation. Undo restores them.",
+};
+function decorateHelpButtons(scope) {
+  if (!scope) return;
+  scope.querySelectorAll("button").forEach((b) => {
+    if (b.dataset.helpdone) return;
+    const txt = HELP_TEXT[b.id];
+    if (!txt) return;
+    b.dataset.helpdone = "1";
+    const s = document.createElement("span");
+    s.className = "helpq";
+    s.textContent = "?";
+    s.dataset.tip = txt;
+    s.setAttribute("aria-label", txt);
+    s.tabIndex = 0;
+    b.after(s);
+  });
+}
 function renderInspectorActions(html) {
   $("inspectorActions").innerHTML =
     html +
     `<div class="shortcut-legend">↑↓ Navigate · Enter Confirm · J Wrong · K Skip · L Keep Local · Ctrl+Z Undo</div>`;
+  decorateHelpButtons($("inspectorActions"));
 }
 function wireInspectorActions(r) {
   const on = (id, fn) => {
@@ -1524,6 +1591,7 @@ function wireInspectorActions(r) {
   on("inspectorBack", () =>
     document.body.classList.remove("inspector-open"),
   );
+  decorateHelpButtons($("inspectorBody"));
 }
 function inspectorHead(r) {
   const v = LIBRARY_VIEWS[libraryKind];

@@ -38,7 +38,7 @@ from datetime import datetime, timedelta
 import requests
 from flask import (
     Flask, Response, jsonify, make_response, render_template, request,
-    stream_with_context,
+    send_file, stream_with_context,
 )
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1311,7 +1311,7 @@ def musicbrainz_track_search(local):
         payload = http_json(
             "https://musicbrainz.org/ws/2/recording/",
             params={"query": query, "fmt": "json", "limit": 5},
-            headers={"User-Agent": "StreamCheck/2.0 (local-media checker)"},
+            headers={"User-Agent": "StreamCheck/2.1 (local-media checker)"},
             timeout=15, retries=3,
         )
         return parse_musicbrainz_recordings(payload) if payload is not None else None
@@ -1949,7 +1949,7 @@ def comicvine_search(series, number, api_key):
             "https://comicvine.gamespot.com/api/issues/",
             params={"api_key": api_key, "format": "json",
                     "filter": f"name:{series}", "resources": "issue", "limit": 5},
-            headers={"User-Agent": "StreamCheck/2.0"},
+            headers={"User-Agent": "StreamCheck/2.1"},
         )
         return parse_comicvine_issues(payload) if payload is not None else None
 
@@ -3586,7 +3586,7 @@ def test_comicvine_credentials():
     payload = http_json(
         "https://comicvine.gamespot.com/api/issues/",
         params={"api_key": key, "format": "json", "limit": 1},
-        headers={"User-Agent": "StreamCheck/2.0"})
+        headers={"User-Agent": "StreamCheck/2.1"})
     if payload and "results" in payload:
         return jsonify({"ok": True, "message": "ComicVine accepted the key."})
     return jsonify({"ok": False, "message": "ComicVine did not accept the key."})
@@ -4477,6 +4477,23 @@ def export_selected():
 
 
 
+@app.route("/api/media")
+def serve_media():
+    """Stream a scanned local file into the inspector's media player.
+
+    Only files present in scan results are served (no arbitrary paths);
+    conditional=True gives Range support so audio/video can seek.
+    """
+    path = request.args.get("path", "")
+    _kind, row = _find_row_any(path)
+    if row is None or not os.path.isfile(path):
+        return jsonify({"ok": False, "message": "Media file not found."}), 404
+    response = send_file(os.path.abspath(path), conditional=True)
+    response.headers["Accept-Ranges"] = "bytes"
+    response.headers["Cache-Control"] = "private, max-age=300"
+    return response
+
+
 @app.route("/api/open", methods=["POST"])
 def open_item():
     data = request.get_json(force=True)
@@ -4521,7 +4538,7 @@ def album_tracks():
     payload = http_json(
         "https://musicbrainz.org/ws/2/release/",
         params={"query": query, "fmt": "json", "limit": 3},
-        headers={"User-Agent": "StreamCheck/2.0 (local-media checker)"},
+        headers={"User-Agent": "StreamCheck/2.1 (local-media checker)"},
         timeout=15, retries=3,
     )
     releases = (payload or {}).get("releases") or []
@@ -4534,7 +4551,7 @@ def album_tracks():
     detail = http_json(
         f"https://musicbrainz.org/ws/2/release/{release.get('id','')}",
         params={"fmt": "json", "inc": "recordings"},
-        headers={"User-Agent": "StreamCheck/2.0 (local-media checker)"},
+        headers={"User-Agent": "StreamCheck/2.1 (local-media checker)"},
         timeout=15, retries=3,
     )
     tracks = []
@@ -4604,7 +4621,7 @@ def artwork_proxy():
             pass
     try:
         resp = requests.get(url, timeout=15,
-                            headers={"User-Agent": "StreamCheck/2.0"})
+                            headers={"User-Agent": "StreamCheck/2.1"})
     except requests.RequestException:
         return jsonify({"ok": False, "message": "Artwork fetch failed."}), 502
     if resp.status_code != 200 or not resp.content:

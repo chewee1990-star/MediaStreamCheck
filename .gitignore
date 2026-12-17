@@ -6,3 +6,5 @@ __pycache__/
 .venv/
 *.egg-info/
 build/
+# Per-version snapshot copies (see README "Versioning")
+v[0-9]*/

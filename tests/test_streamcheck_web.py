@@ -213,7 +213,10 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(row["type"], "Music")
         self.assertIn("Deezer", row["provider_names"])
         yt = [p for p in row["music_providers"] if p["name"] == "YouTube Music"][0]
-        self.assertEqual(yt["status"], "search_link")
+        # With ytmusicapi installed this is a confirmed "found"; otherwise a
+        # search-link fallback. Accept whichever the environment provides.
+        self.assertEqual(
+            yt["status"], "found" if web.HAVE_YTMUSICAPI else "search_link")
         r = self.client.get("/api/results?library=music")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(len(r.get_json()), 1)
@@ -948,6 +951,27 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(infos[0][0], web.socket.AF_INET)
         finally:
             web._orig_getaddrinfo = old_gai
+
+    def test_52_media_endpoint(self):
+        target = os.path.join(BASE, "preview.mp3")
+        with open(target, "wb") as fh:
+            fh.write(b"0123456789abcdef")
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{"filepath": target, "title": "Preview",
+                           "matched": "Preview", "type": "Music",
+                           "file_size": 16}]
+        try:
+            r = self.client.get("/api/media?path=" + target)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.data, b"0123456789abcdef")
+            r = self.client.get("/api/media?path=" + target,
+                                headers={"Range": "bytes=4-7"})
+            self.assertEqual(r.status_code, 206)
+            self.assertEqual(r.data, b"4567")
+            r = self.client.get("/api/media?path=" + os.path.join(BASE, "nope.mp3"))
+            self.assertEqual(r.status_code, 404)
+        finally:
+            web.MUSIC_ROWS = old_rows
 
 
 if __name__ == "__main__":
