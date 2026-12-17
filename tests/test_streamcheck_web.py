@@ -589,6 +589,132 @@ class WebApiTests(unittest.TestCase):
         finally:
             web.deezer_track_search = old
 
+    def test_39_settings_validation(self):
+        s = web.Settings.from_dict({
+            "workers": 99, "theme": "Bogus", "library_kind": "bogus",
+            "review_threshold": -5, "schedule_time": "25:99",
+            "spotify_client_secret": "supersecret", "unknown_key": 1})
+        self.assertEqual(s.workers, 8)
+        self.assertEqual(s.theme, "Dark")
+        self.assertEqual(s.library_kind, "video")
+        self.assertEqual(s.review_threshold, 0)
+        self.assertEqual(s.schedule_time, "03:00")
+        self.assertNotIn("supersecret", repr(s))
+        self.assertNotIn("unknown_key", s.to_dict())
+
+    def test_40_scheduler_due_checks(self):
+        from datetime import datetime
+        cfg = {"schedule_enabled": True, "schedule_time": "03:00"}
+        due = datetime(2026, 12, 17, 3, 0)
+        self.assertTrue(web.should_run_schedule(cfg, due, last_date="2026-12-16"))
+        self.assertFalse(web.should_run_schedule(cfg, due, last_date="2026-12-17"))
+        self.assertFalse(web.should_run_schedule(
+            cfg, datetime(2026, 12, 17, 4, 0), last_date="2026-12-16"))
+        self.assertFalse(web.should_run_schedule(
+            {"schedule_enabled": False}, due, last_date=""))
+        self.assertEqual(
+            web.next_schedule(cfg, datetime(2026, 12, 17, 2, 0)), "2026-12-17 03:00")
+        self.assertEqual(
+            web.next_schedule(cfg, datetime(2026, 12, 17, 4, 0)), "2026-12-18 03:00")
+        self.assertEqual(web.next_schedule({}, due), "")
+
+    def test_41_undo_clear_and_confirm(self):
+        old_rows = web.engine.all_results
+        old_cache = dict(web.engine.scan_cache)
+        row = {"filepath": r"C:\v\A.mkv", "title": "A", "matched": "A",
+               "type": "Film", "providers": "", "provider_names": [],
+               "streaming_names": [], "on_streaming": False,
+               "needs_review": True, "match_confidence": 40}
+        web.engine.all_results = [dict(row)]
+        web.engine.scan_cache = {row["filepath"]: {"row": dict(row)}}
+        web._CONFIRM_SNAPSHOT.clear()
+        try:
+            r = self.client.post("/api/results/confirm",
+                                 json={"paths": [row["filepath"]]})
+            self.assertEqual(r.get_json()["confirmed"], 1)
+            self.assertFalse(web.engine.all_results[0]["needs_review"])
+            r = self.client.post("/api/results/unconfirm", json={})
+            self.assertEqual(r.get_json()["restored"], 1)
+            self.assertTrue(web.engine.all_results[0]["needs_review"])
+            self.assertEqual(web.engine.all_results[0]["match_confidence"], 40)
+
+            self.client.post("/api/clear", json={"library": "video"})
+            self.assertEqual(web.engine.all_results, [])
+            r = self.client.post("/api/clear/undo")
+            self.assertEqual(r.get_json()["restored"], 1)
+            self.assertEqual(len(web.engine.all_results), 1)
+        finally:
+            web.engine.all_results = old_rows
+            web.engine.scan_cache = old_cache
+            web._CONFIRM_SNAPSHOT.clear()
+            web._CLEAR_SNAPSHOT.update(kind=None, rows=None)
+
+    def test_42_m3u_dbexport_confidence(self):
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{
+            "filepath": r"C:\music\song.mp3", "title": "Song", "matched": "Song",
+            "type": "Music", "artist": "Artist", "album": "Album",
+            "duration_sec": 180, "match_confidence": 100,
+            "provider_names": ["Spotify"], "streaming_names": ["Spotify"],
+            "on_streaming": True,
+            "music_providers": [{"name": "Spotify", "status": "found",
+                                 "url": "https://open.spotify.com/track/abc"}]}]
+        try:
+            r = self.client.get("/api/export?fmt=m3u&library=music")
+            self.assertEqual(r.status_code, 200)
+            body = r.get_data(as_text=True)
+            self.assertIn("#EXTM3U", body)
+            self.assertIn("#EXTINF:180,Artist - Song", body)
+            self.assertIn("# Spotify: https://open.spotify.com/track/abc", body)
+            r = self.client.get("/api/db/export")
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.data.startswith(b"SQLite format 3"))
+            data = self.client.get("/api/health?library=music").get_json()
+            self.assertEqual(sum(data["confidence"].values()), 1)
+            self.assertEqual(data["confidence"]["95-100"], 1)
+        finally:
+            web.MUSIC_ROWS = old_rows
+
+    def test_43_artwork_proxy(self):
+        from unittest.mock import patch
+
+        class FakeResp:
+            status_code = 200
+            content = b"fake-image-bytes"
+            headers = {"Content-Type": "image/jpeg"}
+
+        url = "https://image.tmdb.org/t/p/w500/poster-test.jpg"
+        with patch.object(web.requests, "get", return_value=FakeResp()) as get:
+            r = self.client.get("/api/artwork?u=" + url)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.data, b"fake-image-bytes")
+            r2 = self.client.get("/api/artwork?u=" + url)
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(get.call_count, 1)  # second hit served from cache
+        r = self.client.get("/api/artwork?u=https://evil.example/x.jpg")
+        self.assertEqual(r.status_code, 400)
+
+    def test_44_login_and_csrf(self):
+        old_token = web.TOKEN
+        old_rows = web.engine.all_results
+        web.TOKEN = "sekret"
+        client = web.app.test_client()
+        try:
+            self.assertEqual(client.get("/api/status").status_code, 401)
+            self.assertEqual(
+                client.post("/api/login", json={"token": "wrong"}).status_code, 401)
+            r = client.post("/api/login", json={"token": "sekret"})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(client.get("/api/status").status_code, 200)
+            # cookie-auth POST without our custom header is rejected (CSRF)
+            self.assertEqual(client.post("/api/clear", json={}).status_code, 403)
+            r = client.post("/api/clear", json={},
+                            headers={"X-Requested-With": "fetch"})
+            self.assertEqual(r.status_code, 200)
+        finally:
+            web.TOKEN = old_token
+            web.engine.all_results = old_rows
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

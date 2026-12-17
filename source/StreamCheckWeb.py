@@ -26,13 +26,13 @@ import sys
 import threading
 import time
 import webbrowser
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import logging
 from logging.handlers import RotatingFileHandler
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import requests
 from flask import (
@@ -191,6 +191,115 @@ def apply_env_secrets(cfg):
         if value:
             out[key] = value
     return out
+
+
+@dataclass
+class Settings:
+    """Validated configuration (get/post-config boundary).  Secrets use
+    ``repr=False`` so they never leak into logs or tracebacks."""
+
+    api_key: str = field(default="", repr=False)
+    folder: str = ""
+    region: str = "GB"
+    source: str = "Folder"
+    workers: int = 4
+    offline: bool = False
+    exclude_keywords: str = core.DEFAULT_EXCLUSIONS
+    enrich_details: bool = True
+    currency: str = "£"
+    service_prices: dict = field(default_factory=dict)
+    budget: object = ""
+    must_keep_services: list = field(default_factory=list)
+    optimizer_max_services: int = 6
+    theme: str = "Dark"
+    use_tvmaze: bool = True
+    use_anilist: bool = False
+    omdb_key: str = field(default="", repr=False)
+    review_threshold: int = 70
+    server: dict = field(default_factory=dict)
+    thetvdb_key: str = field(default="", repr=False)
+    trakt_client_id: str = field(default="", repr=False)
+    use_anidb: bool = False
+    opensubtitles_key: str = field(default="", repr=False)
+    use_imdb_offline: bool = True
+    requests_per_minute: int = 60
+    library_kind: str = "video"
+    spotify_client_id: str = field(default="", repr=False)
+    spotify_client_secret: str = field(default="", repr=False)
+    spotify_market: str = "GB"
+    use_spotify: bool = True
+    use_youtube_music: bool = True
+    use_deezer: bool = True
+    use_apple_music: bool = True
+    use_musicbrainz: bool = True
+    youtube_api_key: str = field(default="", repr=False)
+    check_audible: bool = True
+    check_spotify_audiobooks: bool = True
+    check_apple_books: bool = True
+    check_google_books: bool = True
+    check_kindle: bool = True
+    check_kobo: bool = True
+    check_kindle_comics: bool = True
+    check_google_play_books: bool = True
+    check_kobo_comics: bool = True
+    comicvine_key: str = field(default="", repr=False)
+    short_circuit_isrc: bool = True
+    schedule_enabled: bool = False
+    schedule_time: str = "03:00"
+    schedule_library: str = "video"
+    notify_done: bool = False
+
+    def __post_init__(self):
+        def clamp(value, default, lo, hi):
+            try:
+                return max(lo, min(hi, int(value)))
+            except (TypeError, ValueError):
+                return default
+
+        self.workers = clamp(self.workers, 4, 1, 8)
+        self.optimizer_max_services = clamp(self.optimizer_max_services, 6, 1, 12)
+        self.review_threshold = clamp(self.review_threshold, 70, 0, 100)
+        self.requests_per_minute = max(1, clamp(self.requests_per_minute, 60, 1, 3600))
+        if self.theme not in ("Dark", "Light", "System"):
+            self.theme = "Dark"
+        if self.library_kind not in LIBRARY_KINDS:
+            self.library_kind = "video"
+        if self.schedule_library not in LIBRARY_KINDS:
+            self.schedule_library = self.library_kind
+        if self.source not in ("Folder", "Plex", "Jellyfin"):
+            self.source = "Folder"
+        for attr in ("region", "spotify_market"):
+            value = str(getattr(self, attr) or "GB").strip().upper()
+            setattr(self, attr, value if len(value) == 2 else "GB")
+        if self.budget not in ("", None):
+            try:
+                float(self.budget)
+            except (TypeError, ValueError):
+                self.budget = ""
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(self.schedule_time or "")):
+            self.schedule_time = "03:00"
+        for name in ("offline", "enrich_details", "use_tvmaze", "use_anilist",
+                     "use_anidb", "use_imdb_offline", "use_spotify",
+                     "use_youtube_music", "use_deezer", "use_apple_music",
+                     "use_musicbrainz", "check_audible",
+                     "check_spotify_audiobooks", "check_apple_books",
+                     "check_google_books", "check_kindle", "check_kobo",
+                     "check_kindle_comics", "check_google_play_books",
+                     "check_kobo_comics", "short_circuit_isrc",
+                     "schedule_enabled", "notify_done"):
+            setattr(self, name, core._as_bool(getattr(self, name), bool(getattr(self, name))))
+
+    @classmethod
+    def from_dict(cls, data):
+        known = {f.name for f in cls.__dataclass_fields__.values()}
+        return cls(**{k: v for k, v in (data or {}).items() if k in known})
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def load_settings():
+    return Settings.from_dict(load_config())
 
 
 def _db_put(kind, key, payload):
@@ -2677,6 +2786,67 @@ def scan_worker(cfg):
 
 
 
+_SCHEDULER_STATE = {"date": "", "started": False}
+
+
+def should_run_schedule(cfg, now=None, last_date=None):
+    """Pure due-check so the scheduler is testable without sleeping."""
+    now = now or datetime.now()
+    if not cfg.get("schedule_enabled"):
+        return False
+    try:
+        hh, mm = (int(part) for part in str(cfg.get("schedule_time") or "03:00").split(":"))
+    except (TypeError, ValueError):
+        return False
+    if (now.hour, now.minute) != (hh, mm):
+        return False
+    last = _SCHEDULER_STATE.get("date") if last_date is None else last_date
+    return last != now.date().isoformat()
+
+
+def next_schedule(cfg, now=None):
+    if not cfg.get("schedule_enabled"):
+        return ""
+    now = now or datetime.now()
+    try:
+        hh, mm = (int(part) for part in str(cfg.get("schedule_time") or "03:00").split(":"))
+        candidate = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    except (TypeError, ValueError):
+        return ""
+    if candidate <= now:
+        candidate = candidate + timedelta(days=1)
+    return candidate.strftime("%Y-%m-%d %H:%M")
+
+
+def _scheduler_loop():
+    while True:
+        time.sleep(20)
+        try:
+            cfg = apply_env_secrets(load_config())
+            if should_run_schedule(cfg):
+                with STATE_LOCK:
+                    scanning = bool(STATE.get("scanning"))
+                if scanning:
+                    continue
+                _SCHEDULER_STATE["date"] = datetime.now().date().isoformat()
+                scan_cfg = dict(cfg)
+                scan_cfg["library_kind"] = (
+                    cfg.get("schedule_library") or cfg.get("library_kind") or "video")
+                logger.info("Scheduled %s scan starting", scan_cfg["library_kind"])
+                threading.Thread(target=scan_worker, args=(scan_cfg,),
+                                 daemon=True, name="streamcheck-scheduled-scan").start()
+        except Exception as exc:  # scheduler must never die
+            logger.error("Scheduler error: %s", exc)
+
+
+def start_scheduler():
+    if _SCHEDULER_STATE.get("started"):
+        return
+    _SCHEDULER_STATE["started"] = True
+    threading.Thread(target=_scheduler_loop, daemon=True,
+                     name="streamcheck-scheduler").start()
+
+
 def restore_cached_results():
     rows = []
     for path, entry in engine.scan_cache.items():
@@ -2997,8 +3167,17 @@ def health_data(kind="video"):
         hours = sum(r.get("runtime", 0) or 0 for r in rows) / 60
         cache_entries = len(engine.scan_cache)
         cache_version = core.CACHE_VERSION
+    confidences = [int(r.get("match_confidence") or 0) for r in rows]
+    confidence_hist = {
+        "<50": sum(1 for c in confidences if c < 50),
+        "50-69": sum(1 for c in confidences if 50 <= c < 70),
+        "70-84": sum(1 for c in confidences if 70 <= c < 85),
+        "85-94": sum(1 for c in confidences if 85 <= c < 95),
+        "95-100": sum(1 for c in confidences if c >= 95),
+    }
     return {
         "kind": kind, "total": total, "streaming": streaming, "unmatched": unmatched,
+        "confidence": confidence_hist,
         "review": sum(1 for r in rows if r.get("needs_review")),
         "duplicates": sum(1 for r in rows if r.get("duplicate")),
         "groups": len(groups), "reclaim_gb": reclaim / 1024 ** 3,
@@ -3018,16 +3197,42 @@ def health_data(kind="video"):
 def check_token():
     if not TOKEN:
         return None
-    supplied = (
-        request.args.get("token")
-        or request.headers.get("X-Auth-Token")
-        or request.cookies.get("sc_token")
-    )
-    if supplied == TOKEN:
+    if request.path in ("/api/login", "/api/logout"):
+        return None
+    via_header = request.headers.get("X-Auth-Token") == TOKEN
+    via_query = request.args.get("token") == TOKEN
+    via_cookie = request.cookies.get("sc_token") == TOKEN
+    if via_header or via_query:
+        return None
+    if via_cookie:
+        # Browser cookie auth: state-changing requests must carry our custom
+        # header (cross-site forgeries cannot set it without CORS/preflight).
+        if request.method == "POST" and \
+                request.headers.get("X-Requested-With") != "fetch":
+            return jsonify({"ok": False, "message": "Missing X-Requested-With header"}), 403
         return None
     if request.path == "/":
         return "Unauthorized — open with ?token=YOUR_TOKEN", 401
     return jsonify({"ok": False, "message": "Unauthorized"}), 401
+
+
+@app.route("/api/login", methods=["POST"])
+def login():
+    if not TOKEN:
+        return jsonify({"ok": True, "message": "No token configured."})
+    data = request.get_json(silent=True) or {}
+    if str(data.get("token") or "") == TOKEN:
+        response = jsonify({"ok": True, "message": "Logged in."})
+        response.set_cookie("sc_token", TOKEN, httponly=True, samesite="Lax")
+        return response
+    return jsonify({"ok": False, "message": "Incorrect token."}), 401
+
+
+@app.route("/api/logout", methods=["POST"])
+def logout():
+    response = jsonify({"ok": True, "message": "Logged out."})
+    response.set_cookie("sc_token", "", expires=0, httponly=True, samesite="Lax")
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -3072,34 +3277,13 @@ def status():
         payload = dict(STATE)
         payload["errors"] = list(STATE["errors"][-40:])
     payload["services"] = all_services(rows_for_kind(payload.get("library_kind", "video")))
+    payload["next_schedule"] = next_schedule(apply_env_secrets(load_config()))
     return jsonify(payload)
 
 
 @app.route("/api/config")
 def get_config():
-    cfg = load_config()
-    defaults = {
-        "api_key": "", "folder": "", "region": "GB", "source": "Folder",
-        "workers": 4, "offline": False, "exclude_keywords": core.DEFAULT_EXCLUSIONS,
-        "enrich_details": True, "currency": "£", "service_prices": {},
-        "budget": "", "must_keep_services": [], "optimizer_max_services": 6,
-        "theme": "Dark", "use_tvmaze": True, "use_anilist": False,
-        "omdb_key": "", "review_threshold": 70, "server": {},
-        "thetvdb_key": "", "trakt_client_id": "", "use_anidb": False,
-        "opensubtitles_key": "", "use_imdb_offline": True,
-        "requests_per_minute": 60,
-        "library_kind": "video",
-        "spotify_client_id": "", "spotify_client_secret": "", "spotify_market": "GB",
-        "use_spotify": True, "use_youtube_music": True, "use_deezer": True,
-        "use_apple_music": True, "use_musicbrainz": True, "youtube_api_key": "",
-        "check_audible": True, "check_spotify_audiobooks": True,
-        "check_apple_books": True, "check_google_books": True,
-        "check_kindle": True, "check_kobo": True,
-        "check_kindle_comics": True, "check_google_play_books": True,
-        "check_kobo_comics": True, "comicvine_key": "", "short_circuit_isrc": True,
-    }
-    for key, value in defaults.items():
-        cfg.setdefault(key, value)
+    cfg = Settings.from_dict(load_config()).to_dict()
     flags = env_secret_flags()
     for key, enabled in flags.items():
         if enabled:
@@ -3107,17 +3291,16 @@ def get_config():
     cfg["env_secrets"] = flags
     return jsonify(cfg)
 
-
 @app.route("/api/config", methods=["POST"])
 def post_config():
-    cfg = load_config()
+    stored = load_config()
     incoming = request.get_json(force=True) or {}
     for key, enabled in env_secret_flags().items():
         if enabled:
             incoming.pop(key, None)  # env wins; never persist posted secrets over it
-    cfg.update(incoming)
-    save_config(cfg)
-    TMDB_LIMITER.configure(cfg.get("requests_per_minute", 60))
+    merged = Settings.from_dict({**stored, **incoming})
+    save_config(merged.to_dict())
+    TMDB_LIMITER.configure(merged.requests_per_minute)
     return jsonify({"ok": True})
 
 
@@ -3366,12 +3549,17 @@ def resume_scan():
     return jsonify({"ok": True})
 
 
+_CLEAR_SNAPSHOT = {"kind": None, "rows": None}
+_CONFIRM_SNAPSHOT = {}
+
+
 @app.route("/api/clear", methods=["POST"])
 def clear():
     kind = requested_kind() if request.args.get("library") else "video"
     payload = request.get_json(silent=True) or {}
     if payload.get("library"):
         kind = payload["library"] if payload["library"] in LIBRARY_KINDS else "video"
+    _CLEAR_SNAPSHOT.update(kind=kind, rows=list(rows_for_kind(kind) or []))
     if kind == "video":
         engine.all_results = []
     else:
@@ -3382,6 +3570,21 @@ def clear():
                      library_kind=kind)
     publish_state()
     return jsonify({"ok": True, "library": kind})
+
+
+@app.route("/api/clear/undo", methods=["POST"])
+def undo_clear():
+    kind = _CLEAR_SNAPSHOT.get("kind")
+    rows = _CLEAR_SNAPSHOT.get("rows")
+    if kind is None or rows is None:
+        return jsonify({"ok": False, "message": "Nothing to undo."}), 404
+    _CLEAR_SNAPSHOT.update(kind=None, rows=None)
+    set_rows_for_kind(kind, list(rows))
+    with STATE_LOCK:
+        STATE.update(results=len(rows), message=f"Restored {len(rows)} row(s)",
+                     library_kind=kind)
+    publish_state()
+    return jsonify({"ok": True, "restored": len(rows), "library": kind})
 
 
 @app.route("/api/results")
@@ -3415,6 +3618,9 @@ def confirm_rows():
     for kind_name, store_rows, cache in stores:
         for row in store_rows:
             if row["filepath"] in paths:
+                _CONFIRM_SNAPSHOT[row["filepath"]] = (
+                    kind_name, bool(row.get("needs_review")),
+                    int(row.get("match_confidence") or 0))
                 row["needs_review"] = False
                 row["match_confidence"] = 100
                 entry = cache.get(row["filepath"])
@@ -3424,6 +3630,30 @@ def confirm_rows():
                     _db_put(kind_name, row["filepath"], entry)
                     count += 1
     return jsonify({"ok": True, "confirmed": count})
+
+
+@app.route("/api/results/unconfirm", methods=["POST"])
+def unconfirm_rows():
+    requested = (request.get_json(silent=True) or {}).get("paths")
+    paths = set(requested) if requested is not None else set(_CONFIRM_SNAPSHOT)
+    restored = 0
+    for path in list(paths):
+        saved = _CONFIRM_SNAPSHOT.pop(path, None)
+        if not saved:
+            continue
+        kind_name, was_review, was_confidence = saved
+        for row in rows_for_kind(kind_name):
+            if row["filepath"] == path:
+                row["needs_review"] = was_review
+                row["match_confidence"] = was_confidence
+                entry = cache_for_kind(kind_name).get(path)
+                if isinstance(entry, dict) and isinstance(entry.get("row"), dict):
+                    entry["row"]["needs_review"] = was_review
+                    entry["row"]["match_confidence"] = was_confidence
+                    _db_put(kind_name, path, entry)
+                restored += 1
+                break
+    return jsonify({"ok": True, "restored": restored})
 
 
 @app.route("/api/export")
@@ -3438,6 +3668,26 @@ def export():
             mimetype="application/json",
             headers={"Content-Disposition": f"attachment; filename={prefix}.json"},
         )
+    if fmt == "m3u":
+        lines = ["#EXTM3U"]
+        for row in rows:
+            duration = int(row.get("duration_sec") or 0)
+            if not duration and row.get("runtime"):
+                duration = int(row["runtime"]) * 60
+            if not duration:
+                duration = -1
+            creator = row.get("artist") or row.get("author") or row.get("writer") or ""
+            label = f"{creator} - {row.get('title') or row.get('matched', '')}" if creator \
+                else (row.get("title") or row.get("matched", ""))
+            lines.append(f"#EXTINF:{duration},{label}")
+            provider_list = (row.get("music_providers") or row.get("audio_providers")
+                             or row.get("comic_providers") or row.get("providers_list") or [])
+            for provider in provider_list:
+                if provider.get("url"):
+                    lines.append(f"# {provider.get('name', 'Provider')}: {provider['url']}")
+            lines.append(row.get("filepath", ""))
+        return Response("\n".join(lines) + "\n", mimetype="audio/x-mpegurl",
+                        headers={"Content-Disposition": f"attachment; filename={prefix}.m3u"})
     fields_by_kind = {
         "video": ["title", "matched", "type", "providers", "resolution", "codec",
                   "year", "rating", "certification", "runtime", "filepath", "change"],
@@ -3567,6 +3817,75 @@ def audiobook_chapters():
                 "duration_sec": int(row.get("duration_sec") or 0),
             })
     return jsonify({"error": "Audiobook not found in current scan"}), 404
+
+
+ARTWORK_HOSTS = (
+    "image.tmdb.org", "mzstatic.com", "dzcdn.net", "deezer.com",
+    "googleusercontent.com", "books.google.com", "covers.openlibrary.org",
+    "openlibrary.org", "i.ytimg.com",
+)
+ARTWORK_DIR = os.path.join(DATA_DIR, "artwork")
+
+
+def _artwork_allowed(url):
+    try:
+        parsed = urlparse(url or "")
+    except Exception:
+        return False
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and any(
+        host == suffix or host.endswith("." + suffix) for suffix in ARTWORK_HOSTS)
+
+
+@app.route("/api/artwork")
+def artwork_proxy():
+    url = request.args.get("u", "")
+    if not _artwork_allowed(url):
+        return jsonify({"ok": False, "message": "Artwork host not allowed."}), 400
+    os.makedirs(ARTWORK_DIR, exist_ok=True)
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    bin_path = os.path.join(ARTWORK_DIR, digest + ".bin")
+    type_path = os.path.join(ARTWORK_DIR, digest + ".type")
+    if os.path.isfile(bin_path) and os.path.isfile(type_path):
+        try:
+            with open(bin_path, "rb") as fh:
+                data = fh.read()
+            with open(type_path, "r", encoding="utf-8") as fh:
+                ctype = fh.read().strip() or "image/jpeg"
+            return Response(data, mimetype=ctype)
+        except OSError:
+            pass
+    try:
+        resp = requests.get(url, timeout=15,
+                            headers={"User-Agent": "StreamCheck/2.0"})
+    except requests.RequestException:
+        return jsonify({"ok": False, "message": "Artwork fetch failed."}), 502
+    if resp.status_code != 200 or not resp.content:
+        return jsonify({"ok": False, "message": "Artwork not found."}), 502
+    ctype = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
+    tmp_path = f"{bin_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(resp.content)
+        os.replace(tmp_path, bin_path)
+        with open(type_path, "w", encoding="utf-8") as fh:
+            fh.write(ctype)
+    except OSError:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+    return Response(resp.content, mimetype=ctype)
+
+
+@app.route("/api/db/export")
+def db_export():
+    try:
+        data = DB.export_bytes()
+    except Exception as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 500
+    return Response(data, mimetype="application/octet-stream",
+                    headers={"Content-Disposition": "attachment; filename=streamcheck.db"})
 
 
 @app.route("/api/errors")
@@ -3786,6 +4105,7 @@ def rematch():
 TMDB_LIMITER.configure(load_config().get("requests_per_minute", 60))
 restore_cached_results()
 publish_state()   # give SSE clients an immediate snapshot on connect
+start_scheduler()
 
 def cli():
     """Console entry point (`streamcheck-web`, see pyproject.toml)."""

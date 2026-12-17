@@ -15,6 +15,9 @@ import threading
 import time
 
 
+SCHEMA_VERSION = 1
+
+
 class Storage:
     def __init__(self, db_path):
         self.db_path = db_path
@@ -48,6 +51,11 @@ class Storage:
                 );
                 """
             )
+            version_row = self.conn.execute("PRAGMA user_version").fetchone()
+            version = version_row[0] if version_row else 0
+            if version < SCHEMA_VERSION:
+                self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            self.schema_version = SCHEMA_VERSION
             self.conn.commit()
 
     # -- generic meta ------------------------------------------------------
@@ -190,6 +198,16 @@ class Storage:
             self._meta_set("legacy_lookups_imported", "1")
             self.conn.commit()
         return imported
+
+    def export_bytes(self):
+        """Checkpoint WAL and return the whole DB file as bytes."""
+        with self.lock:
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+            with open(self.db_path, "rb") as fh:
+                return fh.read()
 
     def close(self):
         with self.lock:

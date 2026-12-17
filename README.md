@@ -14,7 +14,7 @@ touching your main Python installation's settings directory.
 | `source\StreamCheckWeb.py` | Flask + SSE web application (the supported UI) |
 | `source\templates\index.html` | Page template |
 | `source\static\app.js` / `app.css` | Frontend script and styles |
-| `tests\test_streamcheck_web.py` | API test suite (38 tests) |
+| `tests\test_streamcheck_web.py` | API test suite (44 tests) |
 
 This folder is the single canonical copy of the project and is version
 controlled with git (`data\` runtime files are git-ignored).
@@ -39,7 +39,7 @@ cd "C:\Users\joshw\Downloads\StreamCheck-Backup"
 
 py -3.11 RUN.py install    # install dependencies once
 py -3.11 RUN.py web        # web UI, opens browser
-py -3.11 RUN.py tests      # 38 API tests
+py -3.11 RUN.py tests      # 44 API tests
 py -3.11 RUN.py doctor     # check versions and paths
 ```
 
@@ -88,6 +88,11 @@ Alternatively install as a package: `py -3.11 -m pip install .` provides the
 
 - Typed SSE events (state/progress/log/done, no polling), pause/resume,
   rotating per-file error log (`errors.log`, 1 MB × 3)
+- Scheduled daily scans (Scanning card; next run shown in the status bar),
+  optional browser notification when a scan finishes, Undo for Clear/Confirm
+- Token login (`POST /api/login`, HttpOnly cookie + CSRF header) when
+  `STREAMCHECK_TOKEN` is set; artwork images served via a caching proxy
+  (`/api/artwork`); database backup download from the Health dialog
 - Folder browser (all drives + network shares), Plex/Jellyfin servers
 - Settings view (⚙ button), setup wizard for credentials, dark/light/system themes
 - URL reflects library/filters/view/page; paginated results (50/100/200 per page)
@@ -123,10 +128,11 @@ Deezer, Audible, Kindle, ComicVine, …) is a registered plugin, and the
 frontend renders every library from one config-driven view definition.
 
 - Optimizer (cost/budget/cancel impact), Shows/Albums/Series grouping,
-  Library health dashboard
-- CSV / JSON / XLSX export
+  Library health dashboard (incl. confidence histogram)
+- CSV / JSON / XLSX / M3U playlist export
 
 Run `py -3.11 RUN.py tests` after any change to confirm the API still works.
+
 
 
 
