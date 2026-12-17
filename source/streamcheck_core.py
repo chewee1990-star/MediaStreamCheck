@@ -11,11 +11,9 @@ import json
 import os
 import queue
 import re
-import sys
 import threading
 import time
-from datetime import datetime, timedelta
-from urllib.parse import quote_plus
+from datetime import datetime
 
 import requests
 

@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import logging
 from logging.handlers import RotatingFileHandler
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import requests
 from flask import (
@@ -68,7 +68,6 @@ except ImportError:  # pragma: no cover
 
 try:
     import mutagen
-    from mutagen.easyid3 import EasyID3  # noqa: F401
     HAVE_MUTAGEN = True
 except ImportError:  # pragma: no cover
     HAVE_MUTAGEN = False
@@ -118,8 +117,12 @@ class RateLimiter:
         self.updated = time.monotonic()
 
     def configure(self, per_minute):
+        try:
+            rate = max(1, int(per_minute or 60))
+        except (TypeError, ValueError):
+            rate = 60
         with self.lock:
-            self.rate = max(1, int(per_minute or 60))
+            self.rate = rate
             self.tokens = min(float(self.rate), self.tokens)
 
     def acquire(self):
@@ -279,7 +282,7 @@ AUDIOBOOK_CACHE = {}
 COMIC_CACHE = {}
 LIBRARY_LOCK = threading.Lock()
 
-SPOTIFY_TOKEN = {"access_token": None, "expires_at": 0}
+SPOTIFY_TOKEN = {"access_token": None, "expires_at": 0, "client_id": ""}
 SPOTIFY_LOCK = threading.Lock()
 
 
@@ -384,7 +387,10 @@ def lookup_cache_set(name, key, value):
     """Store a lookup result.  Failures here are never fatal (the cache is an
     optimisation), so a locked DB just skips the write."""
     with _lookup_lock(name):
-        _LOOKUP_MEM.setdefault(name, {})[key] = (time.time(), value)
+        mem = _LOOKUP_MEM.setdefault(name, {})
+        if len(mem) > 50000:
+            mem.clear()
+        mem[key] = (time.time(), value)
         try:
             DB.lookup_put(name, key, value)
         except Exception:
@@ -597,7 +603,10 @@ def anilist_lookup(title):
             params={"query": query, "variables": json.dumps({"q": title})},
         )
         response.raise_for_status()
-        media = (response.json().get("data") or {}).get("Media") or {}
+        payload = response.json()
+        if not isinstance(payload, dict):
+            return None
+        media = (payload.get("data") or {}).get("Media") or {}
         names = [v for v in (media.get("title") or {}).values() if v]
         result = {"titles": names, "year": str(media.get("seasonYear") or "")}
         lookup_cache_set("anilist", cache_key, result)
@@ -764,7 +773,6 @@ def opensubtitles_lookup(path, api_key):
 
 def load_imdb_index():
     """Lazy-load a local IMDb title.basics TSV (gzip) into a lookup index."""
-    global IMDB_META
     with IMDB_LOCK:
         if IMDB_META["loaded"]:
             return IMDB_INDEX
@@ -1236,7 +1244,8 @@ def score_track_candidate(local, cand):
     if local.get("album") and cand.get("album"):
         if normalise_title(local["album"]) == normalise_title(cand["album"]):
             score += 5
-    if local.get("year") and cand.get("year") and int(local["year"]) == int(cand["year"]):
+    if _parse_year(str(local.get("year", ""))) and \
+            _parse_year(str(local.get("year", ""))) == _parse_year(str(cand.get("year", ""))):
         score += 3
     return max(0, min(100, score))
 
@@ -1247,7 +1256,9 @@ def spotify_access_token(cfg):
     if not client_id or not client_secret:
         return None
     with SPOTIFY_LOCK:
-        if SPOTIFY_TOKEN["access_token"] and SPOTIFY_TOKEN["expires_at"] > time.time() + 30:
+        if (SPOTIFY_TOKEN["access_token"]
+                and SPOTIFY_TOKEN.get("client_id") == client_id
+                and SPOTIFY_TOKEN["expires_at"] > time.time() + 30):
             return SPOTIFY_TOKEN["access_token"]
         try:
             response = requests.post(
@@ -1260,6 +1271,7 @@ def spotify_access_token(cfg):
         except (requests.RequestException, ValueError):
             return None
         SPOTIFY_TOKEN["access_token"] = data.get("access_token")
+        SPOTIFY_TOKEN["client_id"] = client_id
         SPOTIFY_TOKEN["expires_at"] = time.time() + int(data.get("expires_in", 3600) or 3600)
         return SPOTIFY_TOKEN["access_token"]
 
@@ -1327,6 +1339,8 @@ def deezer_track_search(local):
     query = f'artist:"{local.get("artist","")}" track:"{local.get("title","")}"'
     payload = http_json("https://api.deezer.com/search",
                         params={"q": query, "limit": 5})
+    if payload is None:  # transient failure: retry next scan, don't cache []
+        return []
     results = parse_deezer_tracks(payload)
     lookup_cache_set("deezer", key, results)
     return results
@@ -1358,6 +1372,8 @@ def itunes_track_search(local, cfg):
                 "entity": "song", "limit": 5,
                 "country": (cfg.get("spotify_market") or cfg.get("region") or "GB").upper()},
     )
+    if payload is None:
+        return []
     results = parse_itunes_songs(payload)
     lookup_cache_set("itunes", key, results)
     return results
@@ -1399,6 +1415,8 @@ def musicbrainz_track_search(local):
         headers={"User-Agent": "StreamCheck/2.0 (local-media checker)"},
         timeout=15, retries=3,
     )
+    if payload is None:
+        return []
     results = parse_musicbrainz_recordings(payload)
     lookup_cache_set("musicbrainz", key, results)
     return results
@@ -1438,7 +1456,6 @@ def youtube_music_search(local, cfg):
         candidates = []
         for item in (payload or {}).get("items") or []:
             video_id = (item.get("id") or {}).get("videoId", "")
-            snippet = item.get("snippet") or {}
             candidates.append({
                 "title": local.get("title", ""), "artist": local.get("artist", ""),
                 "url": f"https://music.youtube.com/watch?v={video_id}" if video_id else "",
@@ -1794,7 +1811,7 @@ def _best_of(scored):
 
 def match_music_track(local, cfg):
     """Check one track against the enabled streaming/catalogue services."""
-    threshold = int(cfg.get("review_threshold", 70) or 70)
+    threshold = _cfg_int(cfg, "review_threshold", 70, 0, 100)
     ctx = {}
     result = run_providers("music", local, cfg, ctx)
     providers, tried, notes = result["hits"], result["tried"], result["notes"]
@@ -2052,6 +2069,8 @@ def google_books_search(title, author="", isbn=""):
         query = f'intitle:"{title}"'
     payload = http_json("https://www.googleapis.com/books/v1/volumes",
                         params={"q": query, "maxResults": 5})
+    if payload is None:
+        return []
     results = parse_google_books(payload)
     lookup_cache_set("google_books", cache_key, results)
     return results
@@ -2082,6 +2101,8 @@ def open_library_search(title, author=""):
     if author:
         params["author"] = author
     payload = http_json("https://openlibrary.org/search.json", params=params)
+    if payload is None:
+        return []
     results = parse_open_library(payload)
     lookup_cache_set("open_library", cache_key, results)
     return results
@@ -2091,7 +2112,8 @@ def score_book_candidate(title, author, year, cand):
     score = match_score(title, {"title": cand.get("title", "")})
     if author:
         score = round(score * 0.65 + match_score(author, {"title": cand.get("artist", "")}) * 0.35)
-    if year and cand.get("year") and int(year) == int(cand["year"]):
+    if _parse_year(str(year or "")) and \
+            _parse_year(str(year or "")) == _parse_year(str(cand.get("year", ""))):
         score += 5
     return max(0, min(100, score))
 
@@ -2119,7 +2141,7 @@ def apple_books_search(book, cfg):
 
 
 def match_audiobook(book, cfg):
-    threshold = int(cfg.get("review_threshold", 70) or 70)
+    threshold = _cfg_int(cfg, "review_threshold", 70, 0, 100)
     tried, notes = [], []
     ctx = {}
     biblio = resolve_bibliographic("audiobook", book, cfg, ctx, tried, notes)
@@ -2339,13 +2361,15 @@ def comicvine_search(series, number, api_key):
                 "filter": f"name:{series}", "resources": "issue", "limit": 5},
         headers={"User-Agent": "StreamCheck/2.0"},
     )
+    if payload is None:
+        return []
     results = parse_comicvine_issues(payload)
     lookup_cache_set("comicvine", cache_key, results)
     return results
 
 
 def match_comic(meta, cfg):
-    threshold = int(cfg.get("review_threshold", 70) or 70)
+    threshold = _cfg_int(cfg, "review_threshold", 70, 0, 100)
     query_title = " ".join(x for x in [
         meta.get("series", ""),
         (("#" + meta["number"]) if meta.get("number") else ""),
@@ -2388,6 +2412,19 @@ def match_comic(meta, cfg):
         "explanation": explanation, "isbn": isbn,
     }
 
+
+
+def _cfg_int(cfg, key, default, minimum=None, maximum=None):
+    """int() for config values that must never crash a scan (bad API input)."""
+    try:
+        value = int(cfg.get(key, default))
+    except (TypeError, ValueError):
+        value = default
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
 
 
 def _provider_fingerprint(cfg, kind):
@@ -3094,9 +3131,9 @@ def scan_pipeline(adapter, cfg):
     PAUSE_EVENT.set()
     engine.cancel_event.clear()
     CURRENT_CFG["cfg"] = cfg
-    adapter.load_cache(cfg)
-    workers = max(1, min(8, int(cfg.get("workers", 4) or 4)))
     try:
+        adapter.load_cache(cfg)
+        workers = _cfg_int(cfg, "workers", 4, 1, 8)
         if cfg.get("offline"):
             cached = adapter.cached_rows(cfg)
             if cached is not None:
@@ -3277,6 +3314,25 @@ def filtered_rows(kind=None):
         rows = [r for r in rows if r.get("needs_review")]
     if dup == "1":
         rows = [r for r in rows if r.get("duplicate")]
+    sort_key = q.get("sort") or ""
+    allowed_sorts = {
+        "matched", "title", "type", "providers", "resolution", "codec", "change",
+        "artist", "album", "author", "series", "publisher", "filepath",
+        "duration_sec", "page_count", "year",
+    }
+    if sort_key in allowed_sorts:
+        numeric = sort_key in ("duration_sec", "page_count", "year")
+
+        def _sort_value(row):
+            value = row.get(sort_key)
+            if numeric:
+                try:
+                    return (value is None, float(value or 0))
+                except (TypeError, ValueError):
+                    return (True, 0.0)
+            return (value is None, str(value or "").lower())
+
+        rows = sorted(rows, key=_sort_value, reverse=(q.get("dir") == "-1"))
     return rows
 
 
@@ -3304,7 +3360,7 @@ def optimizer_data(cfg, rows=None):
     except (TypeError, ValueError):
         budget = None
     must = [s for s in cfg.get("must_keep_services", []) if s in services]
-    max_services = int(cfg.get("optimizer_max_services", 6) or 6)
+    max_services = _cfg_int(cfg, "optimizer_max_services", 6, 1, 12)
 
     picks = list(must)
     uncovered = {i for i, r in enumerate(rows) if r.get("streaming_names")}
@@ -3976,8 +4032,8 @@ def export():
         sheet.title = "StreamCheck"
         sheet.append(fields)
         for row in rows:
-            sheet.append([row.get(field, "") for field in fields])
-        for index, field in enumerate(fields, start=1):
+            sheet.append([row.get(column, "") for column in fields])
+        for index, column in enumerate(fields, start=1):
             sheet.column_dimensions[openpyxl.utils.get_column_letter(index)].width = 20
         buf = io.BytesIO()
         workbook.save(buf)
@@ -4204,7 +4260,7 @@ def rematch():
             return jsonify({"ok": False, "message": "Row not found"})
         if kind == "audiobook":
             folder = cfg.get("folder", "")
-            files = row_files = []
+            files = []
             target = next((r for r in AUDIOBOOK_ROWS if r["filepath"] == path), None)
             if target:
                 folder = path if os.path.isdir(path) else os.path.dirname(path)

@@ -512,6 +512,84 @@ class WebApiTests(unittest.TestCase):
         after = open(web.LOG_PATH, encoding="utf-8").read()
         self.assertIn("phase4 logger test", after[len(before):])
 
+    def test_35_transient_failure_not_cached(self):
+        web._LOOKUP_MEM.get("deezer", {}).pop("daft punk|one more time", None)
+        calls = {"n": 0}
+        old_http = web.http_json
+
+        def fake_http(*a, **k):
+            calls["n"] += 1
+            return None
+
+        web.http_json = fake_http
+        try:
+            item = {"artist": "Daft Punk", "title": "One More Time"}
+            self.assertEqual(web.deezer_track_search(item), [])
+            self.assertEqual(web.deezer_track_search(item), [])
+            self.assertEqual(calls["n"], 2)  # retried, not served from cache
+            self.assertIsNone(web.DB.lookup_get("deezer", "daft punk|one more time"))
+        finally:
+            web.http_json = old_http
+
+    def test_36_server_sort_with_pagination(self):
+        old_rows = web.engine.all_results
+        web.engine.all_results = [
+            {"filepath": f"C:\\v\\{t}.mkv", "title": t, "matched": t,
+             "type": "Film", "providers": "", "provider_names": [],
+             "streaming_names": [], "on_streaming": False}
+            for t in ("Charlie", "Alpha", "Bravo")]
+        try:
+            data = self.client.get(
+                "/api/results?library=video&sort=matched&dir=1&limit=2").get_json()
+            self.assertEqual([r["title"] for r in data["rows"]], ["Alpha", "Bravo"])
+            self.assertEqual(data["total"], 3)
+            data = self.client.get(
+                "/api/results?library=video&sort=matched&dir=-1").get_json()
+            self.assertEqual(data[0]["title"], "Charlie")
+            r = self.client.get("/api/results?library=video&sort=bogus")
+            self.assertEqual(r.status_code, 200)
+        finally:
+            web.engine.all_results = old_rows
+
+    def test_37_spotify_token_keyed_by_client(self):
+        from unittest.mock import patch
+
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"access_token": "tok-b", "expires_in": 3600}
+
+        old_token = dict(web.SPOTIFY_TOKEN)
+        web.SPOTIFY_TOKEN.update(
+            {"access_token": "tok-a", "expires_at": web.time.time() + 3600,
+             "client_id": "client-a"})
+        try:
+            with patch.object(web.requests, "post", return_value=FakeResp()) as post:
+                token = web.spotify_access_token(
+                    {"spotify_client_id": "client-b", "spotify_client_secret": "s"})
+            self.assertEqual(token, "tok-b")
+            self.assertTrue(post.called)
+        finally:
+            web.SPOTIFY_TOKEN.clear()
+            web.SPOTIFY_TOKEN.update(old_token)
+
+    def test_38_bad_numeric_config_does_not_crash(self):
+        self.assertEqual(web._cfg_int({"workers": "abc"}, "workers", 4, 1, 8), 4)
+        self.assertEqual(web._cfg_int({"workers": 99}, "workers", 4, 1, 8), 8)
+        old = web.deezer_track_search
+        web.deezer_track_search = lambda l: []
+        try:
+            match = web.match_music_track(
+                {"title": "T", "artist": "A", "duration_sec": 10},
+                {"review_threshold": "not-a-number", "use_spotify": False,
+                 "use_youtube_music": False, "use_deezer": True,
+                 "use_apple_music": False, "use_musicbrainz": False})
+            self.assertIn("confidence", match)
+        finally:
+            web.deezer_track_search = old
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

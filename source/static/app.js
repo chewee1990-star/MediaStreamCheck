@@ -8,7 +8,7 @@ function fmtDuration(sec){sec=Math.round(sec||0);if(!sec)return '—';const h=Ma
 function providerPills(r,confirmedOnly=true){const list=r.music_providers||r.audio_providers||r.comic_providers||r.providers_list||[];
   if(list.length)return list.filter(p=>!confirmedOnly||p.status==='found').map(p=>`<span class="pill ${p.status==='found'?'stream':''}" title="${esc(p.status)}">${esc(p.name)}${p.status!=='found'?' ↗':''}</span>`).join('');
   return (r.provider_names||[]).map(n=>`<span class="pill stream">${esc(n)}</span>`).join('');}
-function bindSortHeaders(){document.querySelectorAll('#resultsHead th[data-s]').forEach(th=>th.onclick=()=>{const k=th.dataset.s;sortDir=sortKey===k?-sortDir:1;sortKey=k;renderTable();});}
+function bindSortHeaders(){document.querySelectorAll('#resultsHead th[data-s]').forEach(th=>th.onclick=()=>{const k=th.dataset.s;sortDir=sortKey===k?-sortDir:1;sortKey=k;loadResults();});}
 const LIBRARY_VIEWS={
  video:{
   detailTitle:'Details',empty:'No results yet — choose a folder and press <b>Scan Library</b>.',noArtwork:'No poster',showOverview:true,
@@ -28,9 +28,9 @@ const LIBRARY_VIEWS={
     `<td>${esc(r.change||'')}</td>`,
     `<td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td>`],
   actions:(r,i)=>`<button class="btn sm" onclick="openRow(${i})">Open availability</button>
-    <button class="btn sm" onclick="openTarget('${esc(r.filepath)}','file')">Play file</button>
-    <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.title)}','${esc(r.type)}')">Re-match</button>
-    ${r.trailer_key?`<button class="btn sm" onclick="openTarget('https://www.youtube.com/watch?v=${esc(r.trailer_key)}','url')">Trailer</button>`:''}`},
+    <button class="btn sm" onclick="openTarget('${q(r.filepath)}','file')">Play file</button>
+    <button class="btn sm" onclick="rematch('${q(r.filepath)}','${esc(r.title)}','${esc(r.type)}')">Re-match</button>
+    ${r.trailer_key?`<button class="btn sm" onclick="openTarget('https://www.youtube.com/watch?v=${q(r.trailer_key)}','url')">Trailer</button>`:''}`},
  music:{
   detailTitle:'Track details',empty:'No music yet — choose a music folder and press <b>Scan Music Library</b>.',noArtwork:'No artwork',
   columns:[['matched','Track'],['artist','Artist'],['album','Album'],['providers','Platforms'],['duration_sec','Duration'],['filepath','File']],
@@ -51,8 +51,8 @@ const LIBRARY_VIEWS={
     `<td>${c.names||'<span class="muted">—</span>'}</td>`,
     `<td>${fmtDuration(r.duration_sec)} <span class="muted">${esc(r.codec||'')}</span></td>`,
     `<td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td>`],
-  actions:(r,i)=>`<button class="btn sm" onclick="openTarget('${esc(r.filepath)}','file')">Play file</button>
-    <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.title)}','Music','${esc(r.artist||'')}')">Re-match</button>`},
+  actions:(r,i)=>`<button class="btn sm" onclick="openTarget('${q(r.filepath)}','file')">Play file</button>
+    <button class="btn sm" onclick="rematch('${q(r.filepath)}','${esc(r.title)}','Music','${esc(r.artist||'')}')">Re-match</button>`},
  audiobook:{
   detailTitle:'Audiobook details',empty:'No audiobooks yet — choose a folder and press <b>Scan Audiobooks</b>.',noArtwork:'No cover',showOverview:true,
   columns:[['matched','Book'],['author','Author'],['series','Series'],['providers','Platforms'],['duration_sec','Runtime'],['filepath','Book folder / file']],
@@ -75,8 +75,8 @@ const LIBRARY_VIEWS={
     `<td>${c.names||'<span class="muted">—</span>'}</td>`,
     `<td>${fmtDuration(r.duration_sec)}</td>`,
     `<td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td>`],
-  actions:(r,i)=>`<button class="btn sm" onclick="openTarget('${esc(r.filepath)}','folder')">Open book folder</button>
-    <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.title)}','Audiobook','${esc(r.author||'')}')">Re-match</button>`},
+  actions:(r,i)=>`<button class="btn sm" onclick="openTarget('${q(r.filepath)}','folder')">Open book folder</button>
+    <button class="btn sm" onclick="rematch('${q(r.filepath)}','${esc(r.title)}','Audiobook','${esc(r.author||'')}')">Re-match</button>`},
  comic:{
   detailTitle:'Comic details',empty:'No comics yet — choose a comics folder and press <b>Scan Comics</b>.',noArtwork:'No cover',
   columns:[['matched','Issue'],['series','Series'],['publisher','Publisher'],['providers','Platforms'],['page_count','Pages'],['filepath','File']],
@@ -99,8 +99,8 @@ const LIBRARY_VIEWS={
     `<td>${c.names||'<span class="muted">—</span>'}</td>`,
     `<td>${esc(r.page_count||0)} pages <span class="muted">${esc(r.codec||'')}</span></td>`,
     `<td class="muted" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.filepath)}</td>`],
-  actions:(r,i)=>`<button class="btn sm" onclick="openTarget('${esc(r.filepath)}','file')">Open file</button>
-    <button class="btn sm" onclick="rematch('${esc(r.filepath)}','${esc(r.series||r.title)}','Comic','')">Re-match</button>`},
+  actions:(r,i)=>`<button class="btn sm" onclick="openTarget('${q(r.filepath)}','file')">Open file</button>
+    <button class="btn sm" onclick="rematch('${q(r.filepath)}','${esc(r.series||r.title)}','Comic','')">Re-match</button>`},
 };
 function renderHead(){const h=$('resultsHead');const heads=LIBRARY_VIEWS[libraryKind].columns;
  h.innerHTML='<tr>'+heads.map(x=>`<th data-s="${x[0]}">${x[1]}</th>`).join('')+'</tr>';bindSortHeaders();}
@@ -120,6 +120,7 @@ function applyLibraryKind(reload=true){const k=libraryKind;
  if(reload)loadResults();}
 async function api(path,opts={}){const r=await fetch(path,opts);if(!r.ok)throw new Error((await r.text())||r.statusText);return r.json();}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function q(s){return String(s??'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/\n/g,'\\n').replace(/\r/g,'\\r').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
 function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';clearTimeout(t._t);t._t=setTimeout(()=>t.style.display='none',2600);}
 function effectiveTheme(){return themeMode==='System'?(window.matchMedia('(prefers-color-scheme: dark)').matches?'Dark':'Light'):themeMode;}
 function applyTheme(){const eff=effectiveTheme();document.documentElement.dataset.theme=eff.toLowerCase();const b=$('themeBtn');if(b){b.textContent=eff==='Dark'?'☀':'☾';b.title=`Theme: ${themeMode} — click to change`;}}
@@ -187,6 +188,7 @@ async function loadResults(reset=true){if(reset)page=0;
   const p=new URLSearchParams(),s=$('search').value.trim();if(s)p.set('search',s);
   p.set('library',libraryKind);p.set('type',$('typeFilter').value);p.set('service',$('serviceFilter').value);
   if(filters.streaming)p.set('streaming','1');if(filters.review)p.set('review','1');if(filters.duplicates)p.set('duplicates','1');
+  if(sortKey){p.set('sort',sortKey);p.set('dir',String(sortDir));}
   const ps=$('pageSize')?$('pageSize').value:'all';
   if(ps!=='all'){p.set('limit',ps);p.set('offset',String(page*parseInt(ps)));
    const d=await api('/api/results?'+p);rows=d.rows;totalRows=d.total;
@@ -210,7 +212,6 @@ function syncUrl(){if(!urlStateReady)return;try{const p=new URLSearchParams();
  const qs=p.toString();history.replaceState(null,'',location.pathname+(qs?'?'+qs:''));}catch(_){}}
 
 function renderTable(){const b=$('resultsBody');let sorted=[...rows];
-  if(sortKey)sorted.sort((a,c)=>String(a[sortKey]||'').localeCompare(String(c[sortKey]||''))*sortDir);
   const v=LIBRARY_VIEWS[libraryKind];
   b.innerHTML=sorted.map(r=>{
     const ctx={
@@ -232,7 +233,7 @@ function setView(v){view=v;$('resultsView').style.display=v==='table'?'block':'n
   $('tableBtn').classList.toggle('primary',v==='table');$('gridBtn').classList.toggle('primary',v==='grid');syncUrl();}
 function providerLinks(r){const list=r.music_providers||r.audio_providers||r.comic_providers||r.providers_list||[];
   if(!list.length)return '';
-  return `<h3 style="color:var(--primary);font-size:12px;margin-top:14px">PLATFORMS</h3>`+list.map(p=>`<div style="display:flex;justify-content:space-between;gap:10px;align-items:center;margin:6px 0"><span>${esc(p.name)} <span class="muted" style="font-size:11px">${esc(p.status)}${p.confidence!=null?' · '+esc(p.confidence)+'%':''}</span></span>${p.url?`<button class="btn sm" onclick="openTarget('${esc(p.url)}','url')">Open ${esc(p.name)}</button>`:'<span class="muted">—</span>'}</div>`).join('');}
+  return `<h3 style="color:var(--primary);font-size:12px;margin-top:14px">PLATFORMS</h3>`+list.map(p=>`<div style="display:flex;justify-content:space-between;gap:10px;align-items:center;margin:6px 0"><span>${esc(p.name)} <span class="muted" style="font-size:11px">${esc(p.status)}${p.confidence!=null?' · '+esc(p.confidence)+'%':''}</span></span>${p.url?`<button class="btn sm" onclick="openTarget('${q(p.url)}','url')">Open ${esc(p.name)}</button>`:'<span class="muted">—</span>'}</div>`).join('');}
 function detail(i){const r=rows[i];if(!r)return;const v=LIBRARY_VIEWS[libraryKind];
  const artwork=v.artwork(r);
  showModal(v.detailTitle,`<div class="grid2"><div><h2>${esc(v.heading(r))}</h2>
@@ -330,7 +331,7 @@ function renderErrors(s){const err=$('errorBar');if(s.errors?.length){err.style.
 function applyState(s){lastState=s;const pct=s.total?Math.round(s.current/s.total*100):0;$('progressBar').style.width=pct+'%';
  $('status').textContent=s.scanning?`${s.message} — ${s.current}/${s.total} ${s.filename}`:s.message;
  renderErrors(s);
- if(!s.scanning&&$('scanBtn').textContent==='Cancel Scan'){$('scanBtn').textContent=scanLabel();$('scanBtn').onclick=doScan;$('pauseBtn').style.display='none';loadConfig().then(renderPrices);loadResults();}
+ if(!s.scanning&&$('scanBtn').textContent==='Cancel Scan'){$('scanBtn').textContent=scanLabel();$('scanBtn').onclick=doScan;$('pauseBtn').style.display='none';renderPrices();loadResults();}
  if(s.services){knownServices=s.services;const cur=$('serviceFilter').value;$('serviceFilter').innerHTML='<option>All services</option>'+s.services.map(x=>`<option>${esc(x)}</option>`).join('');if([...$('serviceFilter').options].some(o=>o.value===cur))$('serviceFilter').value=cur;}}
 function connectEvents(){const es=new EventSource('/api/events');
  const onState=e=>{try{applyState(JSON.parse(e.data));}catch(_){}};
@@ -430,7 +431,7 @@ $('pageSize').onchange=()=>loadResults();
 $('prevPage').onclick=()=>{if(page>0){page--;loadResults(false);}};
 $('nextPage').onclick=()=>{page++;loadResults(false);};
 document.querySelectorAll('#chips .chip').forEach(b=>b.onclick=()=>{const f=b.dataset.f;filters[f]=!filters[f];b.classList.toggle('active',filters[f]);loadResults();});
-document.querySelectorAll('th[data-s]').forEach(th=>th.onclick=()=>{const k=th.dataset.s;sortDir=sortKey===k?-sortDir:1;sortKey=k;renderTable();});
+document.querySelectorAll('th[data-s]').forEach(th=>th.onclick=()=>{const k=th.dataset.s;sortDir=sortKey===k?-sortDir:1;sortKey=k;loadResults();});
 ['source','folder','apiKey','region','workers','exclude','offline','enrich','tvmaze','anilist','anidb','imdbOffline','omdbKey','thetvdbKey','traktId','osKey','reqPerMin','reviewThreshold','currency','budget','maxServices','spotifyId','spotifySecret','spotifyMarket','youtubeKey','comicvineKey','useSpotify','useYTMusic','useDeezer','useAppleMusic','useMusicBrainz','checkAudible','checkSpotifyAB','checkAppleBooks','checkGoogleBooks','checkKindle','checkKobo','checkKindleComics','checkGooglePlayBooks','checkKoboComics','shortCircuitIsrc'].forEach(id=>$(id).addEventListener('change',saveConfig));
 $('libraryKind').addEventListener('change',async()=>{libraryKind=$('libraryKind').value;await saveConfig();applyLibraryKind(true);});
 (async function init(){
