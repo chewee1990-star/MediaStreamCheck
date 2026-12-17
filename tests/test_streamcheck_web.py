@@ -1399,6 +1399,10 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("analyserTopBtn", js)
         # Results panel is no longer a nested scroll trap.
         self.assertNotIn("max-height: 300px", css)
+        # The utility view itself is the scroller (height constrained to the
+        # layout row), so wheel + Back-to-top actually work.
+        self.assertIn("body[data-step=\"2\"].utility-open #utilityView", css)
+        self.assertRegex(css, r"#utilityView\s*\{[^}]*height:\s*100%")
 
 
 if __name__ == "__main__":

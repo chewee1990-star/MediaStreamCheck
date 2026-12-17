@@ -611,6 +611,9 @@ pre {
 /* Step views (Phase 2 shell): Step 1 = sources/settings, Step 2 = workspace, Step 3 = report */
 .body {
   display: block;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
 #sidebar {
   display: none;
@@ -1501,6 +1504,7 @@ button.ana-barwrap.facet-chip.active {
 }
 body[data-step="2"].utility-open #utilityView {
   display: block;
+  height: 100%;
   overflow: auto;
   min-height: 0;
   padding: 18px;
