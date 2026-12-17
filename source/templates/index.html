@@ -16,20 +16,22 @@
     <div class="brand"><span class="glyph" aria-hidden="true">◈</span><div><h1>StreamCheck</h1><small>local media · streaming availability</small></div></div>
     <div class="search"><span class="muted" aria-hidden="true">⌕</span><label for="search" class="skip">Search</label><input id="search" type="search" placeholder="Search titles, files, providers…" aria-label="Search titles, files and providers"></div>
     <div class="actions">
-      <button class="btn sm" id="settingsBtn" aria-expanded="true">⚙ Settings</button>
-      <button class="btn sm ghost" id="themeBtn" aria-label="Toggle colour theme">☀</button>
+      <button class="btn sm" id="settingsBtn" aria-expanded="false">⚙ Settings</button>
+      <button class="btn sm ghost" id="themeBtn" aria-label="Cycle colour theme (dark, light, system)" title="Theme">☀</button>
       <button class="btn sm" id="pauseBtn" style="display:none">Pause</button>
       <button class="btn primary" id="scanBtn">Scan Library</button>
     </div>
   </header>
   <div class="body">
     <aside class="sidebar" id="sidebar">
+     <div id="sidebarCards">
       <div class="card"><h2>Source</h2>
         <div class="row"><label>Library</label><select id="libraryKind"><option value="video">Films &amp; TV</option><option value="music">Music</option><option value="audiobook">Audiobooks</option><option value="comic">Comics</option></select></div>
         <div class="row"><label>Source</label><select id="source"><option>Folder</option><option>Plex</option><option>Jellyfin</option></select></div>
         <div class="row"><label>Folder</label><input id="folder" type="text" placeholder="C:\Media"></div>
         <button class="btn sm" id="browseBtn" style="width:100%">Browse folders…</button>
         <button class="btn sm" id="serverBtn" style="width:100%;margin-top:8px">Server settings…</button>
+        <button class="btn sm" id="wizardBtn" style="width:100%;margin-top:8px">🧙 Setup wizard…</button>
         <p class="muted" style="font-size:11px;margin:8px 0 0" id="libraryHint">Scan films and TV programmes against TMDb.</p>
       </div>
       <div class="card" id="musicCard" style="display:none"><h2>Music</h2>
@@ -42,6 +44,7 @@
         <label class="check"><input type="checkbox" id="useDeezer" checked> Deezer</label>
         <label class="check"><input type="checkbox" id="useAppleMusic" checked> Apple Music</label>
         <label class="check"><input type="checkbox" id="useMusicBrainz" checked> MusicBrainz</label>
+        <label class="check"><input type="checkbox" id="shortCircuitIsrc" checked> Stop after exact ISRC match</label>
         <p class="muted" style="font-size:11px">Without Spotify credentials, Spotify shows a search link instead of a confirmed match. YouTube Music uses a search link unless ytmusicapi or a YouTube API key is available.</p>
       </div>
       <div class="card" id="audiobookCard" style="display:none"><h2>Audiobooks</h2>
@@ -87,6 +90,7 @@
         <div class="row"><label>Max svcs</label><input id="maxServices" type="number" value="6" min="1"></div>
         <div id="priceRows"></div>
       </div>
+     </div>
     </aside>
     <main class="main">
       <div class="toolbar">
@@ -103,6 +107,8 @@
         <button class="btn sm" id="healthBtn">Health</button><button class="btn sm" id="errorsBtn">Errors</button>
         <select id="exportFmt" aria-label="Export format" style="width:90px"><option value="csv">CSV</option><option value="json">JSON</option><option value="xlsx">XLSX</option></select>
         <button class="btn sm" id="exportBtn">Export</button><button class="btn sm ghost" id="clearBtn">Clear</button>
+        <select id="pageSize" aria-label="Rows per page" style="width:80px"><option value="all">All rows</option><option value="50">50/page</option><option value="100">100/page</option><option value="200">200/page</option></select>
+        <button class="btn sm ghost" id="prevPage" aria-label="Previous page">‹ Prev</button><span id="pageInfo" class="muted" aria-live="polite"></span><button class="btn sm ghost" id="nextPage" aria-label="Next page">Next ›</button>
       </div>
       <div class="progress"><div id="progressBar"></div></div>
       <div class="errorbar" id="errorBar" role="log" aria-live="polite"></div>

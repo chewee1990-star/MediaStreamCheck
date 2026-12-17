@@ -1,5 +1,6 @@
 const $=id=>document.getElementById(id);
 let config={},rows=[],sortKey='',sortDir=1,view='table',selected=new Set();
+let themeMode='Dark',knownServices=[],page=0,totalRows=0,lastState=null,urlStateReady=false;
 let libraryKind='video';
 const filters={streaming:false,review:false,duplicates:false};
 function scanLabel(){return {video:'Scan Library',music:'Scan Music Library',audiobook:'Scan Audiobooks',comic:'Scan Comics'}[libraryKind]||'Scan Library';}
@@ -120,6 +121,9 @@ function applyLibraryKind(reload=true){const k=libraryKind;
 async function api(path,opts={}){const r=await fetch(path,opts);if(!r.ok)throw new Error((await r.text())||r.statusText);return r.json();}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';clearTimeout(t._t);t._t=setTimeout(()=>t.style.display='none',2600);}
+function effectiveTheme(){return themeMode==='System'?(window.matchMedia('(prefers-color-scheme: dark)').matches?'Dark':'Light'):themeMode;}
+function applyTheme(){const eff=effectiveTheme();document.documentElement.dataset.theme=eff.toLowerCase();const b=$('themeBtn');if(b){b.textContent=eff==='Dark'?'☀':'☾';b.title=`Theme: ${themeMode} — click to change`;}}
+try{window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{if(themeMode==='System')applyTheme();});}catch(_){}
 async function loadConfig(){
   config=await api('/api/config');
   for(const [id,key] of Object.entries({source:'source',folder:'folder',apiKey:'api_key',region:'region',
@@ -142,7 +146,11 @@ async function loadConfig(){
   $('checkKindle').checked=config.check_kindle!==false;$('checkKobo').checked=config.check_kobo!==false;
   $('checkKindleComics').checked=config.check_kindle_comics!==false;$('checkGooglePlayBooks').checked=config.check_google_play_books!==false;
   $('checkKoboComics').checked=config.check_kobo_comics!==false;
-  document.documentElement.dataset.theme=config.theme||'Dark';$('themeBtn').textContent=(config.theme||'Dark')==='Dark'?'☀':'☾';
+  themeMode=['Dark','Light','System'].includes(config.theme)?config.theme:'Dark';applyTheme();
+  $('shortCircuitIsrc').checked=config.short_circuit_isrc!==false;
+  const envFlags=config.env_secrets||{};
+  for(const [id,flag] of Object.entries({apiKey:'api_key',spotifyId:'spotify_client_id',spotifySecret:'spotify_client_secret',youtubeKey:'youtube_api_key',traktId:'trakt_client_id',comicvineKey:'comicvine_key',omdbKey:'omdb_key',osKey:'opensubtitles_key'})){
+    if(envFlags[flag]){const el=$(id);if(el)el.placeholder='Set via environment variable';}}
   renderPrices();
 }
 function collectConfig(){return {
@@ -163,24 +171,44 @@ function collectConfig(){return {
   opensubtitles_key:$('osKey').value,requests_per_minute:parseInt($('reqPerMin').value||60),
   review_threshold:parseInt($('reviewThreshold').value||70),
   currency:$('currency').value,budget:$('budget').value,optimizer_max_services:parseInt($('maxServices').value),
-  service_prices:collectPrices(),must_keep_services:mustKeep(),theme:document.documentElement.dataset.theme,
+  service_prices:collectPrices(),must_keep_services:mustKeep(),theme:themeMode,short_circuit_isrc:$('shortCircuitIsrc').checked,
   server:config.server||{}
 };}
 async function saveConfig(){await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(collectConfig())});}
 function collectPrices(){const o={};document.querySelectorAll('[data-price]').forEach(i=>{if(i.value)o[i.dataset.price]=parseFloat(i.value)||0;});return o;}
 function mustKeep(){return [...document.querySelectorAll('[data-must].active')].map(b=>b.dataset.must);}
-function renderPrices(){const w=$('priceRows');const svc=[...new Set(rows.flatMap(r=>r.streaming_names||[]))].sort();
+function renderPrices(){const w=$('priceRows');const svc=[...new Set([...(knownServices||[]),...rows.flatMap(r=>r.streaming_names||[])])].sort();
   w.innerHTML='<div class="muted" style="font-size:11px;margin:8px 0 4px">Monthly prices</div>'+
    svc.map(s=>`<div class="row"><label>${esc(s)}</label><input type="text" data-price="${esc(s)}" value="${config.service_prices?.[s]??''}" placeholder="0.00"></div>`).join('')+
    '<div class="muted" style="font-size:11px;margin:8px 0 4px">Must-keep</div><div class="chips">'+
    svc.map(s=>`<button class="chip ${(config.must_keep_services||[]).includes(s)?'active':''}" data-must="${esc(s)}">${esc(s)}</button>`).join('')+'</div>';
   w.querySelectorAll('[data-must]').forEach(b=>b.onclick=()=>b.classList.toggle('active'));}
-async function loadResults(){
+async function loadResults(reset=true){if(reset)page=0;
   const p=new URLSearchParams(),s=$('search').value.trim();if(s)p.set('search',s);
   p.set('library',libraryKind);p.set('type',$('typeFilter').value);p.set('service',$('serviceFilter').value);
   if(filters.streaming)p.set('streaming','1');if(filters.review)p.set('review','1');if(filters.duplicates)p.set('duplicates','1');
-  rows=await api('/api/results?'+p);renderTable();renderGrid();$('counts').textContent=`${rows.length} shown`;
-  $('confirmBtn').style.display=filters.review?'inline-block':'none';selected.clear();}
+  const ps=$('pageSize')?$('pageSize').value:'all';
+  if(ps!=='all'){p.set('limit',ps);p.set('offset',String(page*parseInt(ps)));
+   const d=await api('/api/results?'+p);rows=d.rows;totalRows=d.total;
+   const pages=Math.max(1,Math.ceil(totalRows/parseInt(ps)));
+   $('pageInfo').textContent=`page ${page+1}/${pages}`;
+   $('prevPage').disabled=page<=0;$('nextPage').disabled=page>=pages-1;
+   $('counts').textContent=`${rows.length} shown · ${totalRows} total`;
+  }else{rows=await api('/api/results?'+p);totalRows=rows.length;
+   if($('pageInfo'))$('pageInfo').textContent='';
+   $('counts').textContent=`${rows.length} shown`;}
+  renderTable();renderGrid();
+  $('confirmBtn').style.display=filters.review?'inline-block':'none';selected.clear();syncUrl();}
+function syncUrl(){if(!urlStateReady)return;try{const p=new URLSearchParams();
+ if(libraryKind!=='video')p.set('library',libraryKind);
+ const t=$('typeFilter')?.value;if(t&&t!=='All')p.set('type',t);
+ const sv=$('serviceFilter')?.value;if(sv&&sv!=='All services')p.set('service',sv);
+ const q=$('search')?.value.trim();if(q)p.set('q',q);
+ for(const [k,v] of Object.entries(filters))if(v)p.set(k,'1');
+ if(view!=='table')p.set('view',view);
+ const ps=$('pageSize')?.value;if(ps&&ps!=='all'){p.set('size',ps);if(page>0)p.set('page',String(page));}
+ const qs=p.toString();history.replaceState(null,'',location.pathname+(qs?'?'+qs:''));}catch(_){}}
+
 function renderTable(){const b=$('resultsBody');let sorted=[...rows];
   if(sortKey)sorted.sort((a,c)=>String(a[sortKey]||'').localeCompare(String(c[sortKey]||''))*sortDir);
   const v=LIBRARY_VIEWS[libraryKind];
@@ -201,7 +229,7 @@ function renderGrid(){const g=$('gridView');const v=LIBRARY_VIEWS[libraryKind];
     return `<div class="tile" role="button" tabindex="0" aria-label="Details for ${esc(r.matched||r.title)}" onclick="detail(${idx})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();detail(${idx})}" >${artwork?`<img loading="lazy" src="${esc(artwork)}" alt="">`:'<div style="aspect-ratio:2/3;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:28px">◈</div>'}<div><b>${esc(r.matched||r.title)}</b><br><span class="muted">${v.gridSub(r)}</span>${r.needs_review?'<span class="pill review">review</span>':''}</div></div>`;}).join('');}
 
 function setView(v){view=v;$('resultsView').style.display=v==='table'?'block':'none';$('gridView').style.display=v==='grid'?'grid':'none';
-  $('tableBtn').classList.toggle('primary',v==='table');$('gridBtn').classList.toggle('primary',v==='grid');}
+  $('tableBtn').classList.toggle('primary',v==='table');$('gridBtn').classList.toggle('primary',v==='grid');syncUrl();}
 function providerLinks(r){const list=r.music_providers||r.audio_providers||r.comic_providers||r.providers_list||[];
   if(!list.length)return '';
   return `<h3 style="color:var(--primary);font-size:12px;margin-top:14px">PLATFORMS</h3>`+list.map(p=>`<div style="display:flex;justify-content:space-between;gap:10px;align-items:center;margin:6px 0"><span>${esc(p.name)} <span class="muted" style="font-size:11px">${esc(p.status)}${p.confidence!=null?' · '+esc(p.confidence)+'%':''}</span></span>${p.url?`<button class="btn sm" onclick="openTarget('${esc(p.url)}','url')">Open ${esc(p.name)}</button>`:'<span class="muted">—</span>'}</div>`).join('');}
@@ -298,15 +326,97 @@ async function doScan(){await saveConfig();const r=await api('/api/scan',{method
  $('scanBtn').textContent='Cancel Scan';$('scanBtn').onclick=stopScan;$('pauseBtn').style.display='inline-block';toast('Scan started');}
 async function stopScan(){await api('/api/stop',{method:'POST'});toast('Cancelling…');}
 async function togglePause(){const s=(await api('/api/status')).paused;await api('/api/'+(s?'resume':'pause'),{method:'POST'});$('pauseBtn').textContent=s?'Pause':'Resume';}
-function applyState(s){const pct=s.total?Math.round(s.current/s.total*100):0;$('progressBar').style.width=pct+'%';
+function renderErrors(s){const err=$('errorBar');if(s.errors?.length){err.style.display='block';err.innerHTML=s.errors.slice(-8).map(e=>`<div>⚠ ${esc(e.time)} ${esc(e.message)}</div>`).join('');}else err.style.display='none';}
+function applyState(s){lastState=s;const pct=s.total?Math.round(s.current/s.total*100):0;$('progressBar').style.width=pct+'%';
  $('status').textContent=s.scanning?`${s.message} — ${s.current}/${s.total} ${s.filename}`:s.message;
- const err=$('errorBar');if(s.errors?.length){err.style.display='block';err.innerHTML=s.errors.slice(-8).map(e=>`<div>⚠ ${esc(e.time)} ${esc(e.message)}</div>`).join('');}else err.style.display='none';
+ renderErrors(s);
  if(!s.scanning&&$('scanBtn').textContent==='Cancel Scan'){$('scanBtn').textContent=scanLabel();$('scanBtn').onclick=doScan;$('pauseBtn').style.display='none';loadConfig().then(renderPrices);loadResults();}
- if(s.services){$('serviceFilter').innerHTML='<option>All services</option>'+s.services.map(x=>`<option>${esc(x)}</option>`).join('');}}
-function connectEvents(){const es=new EventSource('/api/events');es.onmessage=e=>{try{applyState(JSON.parse(e.data));}catch(_){}};es.onerror=()=>{};}
+ if(s.services){knownServices=s.services;const cur=$('serviceFilter').value;$('serviceFilter').innerHTML='<option>All services</option>'+s.services.map(x=>`<option>${esc(x)}</option>`).join('');if([...$('serviceFilter').options].some(o=>o.value===cur))$('serviceFilter').value=cur;}}
+function connectEvents(){const es=new EventSource('/api/events');
+ const onState=e=>{try{applyState(JSON.parse(e.data));}catch(_){}};
+ for(const name of ['state','progress','done'])es.addEventListener(name,onState);
+ es.addEventListener('log',e=>{try{const entry=JSON.parse(e.data).entry;if(lastState&&entry){lastState={...lastState,errors:[...(lastState.errors||[]),entry].slice(-40)};renderErrors(lastState);}}catch(_){}});
+ es.onerror=()=>{};}
+// --- Setup wizard: guided credential entry with live tests ---
+let wizStep=0; const wizResults={};
+function wizMsg(m){const el=$('wizMsg');if(el)el.textContent=m;}
+async function wizTest(path,body){wizMsg('Testing…');try{const r=await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});wizMsg((r.ok?'✓ ':'✗ ')+(r.message||''));return r;}catch(e){wizMsg('✗ '+e.message);return{ok:false,message:e.message};}}
+async function wizInstallYt(){const b=$('wizInstallYt');if(b){b.disabled=true;b.textContent='Installing…';}wizMsg('Installing ytmusicapi — this can take a minute…');
+ try{const r=await api('/api/install/ytmusicapi',{method:'POST'});wizResults.youtube=r;wizMsg((r.ok?'✓ ':'✗ ')+(r.message||''));}catch(e){wizMsg('✗ '+e.message);}
+ if(b){b.disabled=false;b.textContent='Install ytmusicapi';}}
+function wizCollect(step){
+ if(step===1&&$('wizApiKey'))$('apiKey').value=$('wizApiKey').value;
+ if(step===2){if($('wizSpotId'))$('spotifyId').value=$('wizSpotId').value;
+  if($('wizSpotSecret'))$('spotifySecret').value=$('wizSpotSecret').value;
+  if($('wizSpotMarket'))$('spotifyMarket').value=$('wizSpotMarket').value;}
+ if(step===3&&$('wizYtKey')&&$('wizYtKey').value)$('youtubeKey').value=$('wizYtKey').value;
+ if(step===4){if($('wizCvKey'))$('comicvineKey').value=$('wizCvKey').value;
+  if($('wizTrakt')&&$('wizTrakt').value)$('traktId').value=$('wizTrakt').value;
+  if($('wizOmdb')&&$('wizOmdb').value)$('omdbKey').value=$('wizOmdb').value;}}
+const WIZ_STEPS=[
+ {title:'Welcome',body:()=>`<p>StreamCheck works out of the box with free, keyless services (Deezer, Apple Music, MusicBrainz, Google Books). A few platforms need free credentials — this wizard creates/collects them step by step and tests each one.</p>
+  <p class="muted">Prefer environment variables? Set <code>STREAMCHECK_TMDB_API_KEY</code>, <code>STREAMCHECK_SPOTIFY_ID</code>, <code>STREAMCHECK_SPOTIFY_SECRET</code>, <code>STREAMCHECK_YOUTUBE_API_KEY</code> or <code>STREAMCHECK_COMICVINE_KEY</code> and they override anything typed here.</p>`},
+ {title:'TMDb (video)',body:()=>`<p>For Films &amp; TV availability:</p><ol>
+   <li>Create a free account at <a href="https://www.themoviedb.org/signup" target="_blank" rel="noopener">themoviedb.org</a></li>
+   <li>Open <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener">API settings</a> and copy the <b>API Key (v3 auth)</b></li>
+   <li>Paste it below and test.</li></ol>
+  ${config.env_secrets?.api_key?'<p class="muted">A TMDb key is already supplied via STREAMCHECK_TMDB_API_KEY.</p>':''}
+  <div class="row"><label>API key</label><input id="wizApiKey" type="password" value="${esc($('apiKey').value||'')}"></div>
+  <button class="btn sm" id="wizTestTmdb">Test TMDb key</button>`,
+  setup:()=>{$('wizTestTmdb').onclick=async()=>{wizResults.tmdb=await wizTest('/api/credentials/test/tmdb',{api_key:$('wizApiKey').value});};}},
+ {title:'Spotify',body:()=>`<p>For confirmed Spotify (music + audiobooks) matches:</p><ol>
+   <li>Open the <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify Developer Dashboard</a> and create an app (“StreamCheck”)</li>
+   <li>Set its Redirect URI to <code>http://127.0.0.1:${location.port||8766}/callback</code></li>
+   <li>Copy the Client ID and Client Secret below and test.</li></ol>
+  <p class="muted">Without these, Spotify appears as a search link instead of a confirmed match.</p>
+  ${config.env_secrets?.spotify_client_id?'<p class="muted">Spotify credentials are already supplied via environment variables.</p>':''}
+  <div class="row"><label>Client ID</label><input id="wizSpotId" type="password" value="${esc($('spotifyId').value||'')}"></div>
+  <div class="row"><label>Client secret</label><input id="wizSpotSecret" type="password" value="${esc($('spotifySecret').value||'')}"></div>
+  <div class="row"><label>Market</label><select id="wizSpotMarket">${['GB','US','CA','AU','IE','DE','FR'].map(m=>`<option ${m===($('spotifyMarket').value||'GB')?'selected':''}>${m}</option>`).join('')}</select></div>
+  <button class="btn sm" id="wizTestSpotify">Test Spotify credentials</button>`,
+  setup:()=>{$('wizTestSpotify').onclick=async()=>{wizResults.spotify=await wizTest('/api/credentials/test/spotify',{spotify_client_id:$('wizSpotId').value,spotify_client_secret:$('wizSpotSecret').value,spotify_market:$('wizSpotMarket').value});};}},
+ {title:'YouTube Music',body:()=>`<p>YouTube Music has no official public API. Two optional ways to get confirmed matches (otherwise you get a search link, which still works):</p>
+  <p><b>Option A (recommended):</b> install the free <code>ytmusicapi</code> package:</p>
+  <button class="btn sm" id="wizInstallYt">Install ytmusicapi</button>
+  <p style="margin-top:12px"><b>Option B:</b> a YouTube Data API v3 key from <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">Google Cloud Console</a> (enable “YouTube Data API v3”, create an API key):</p>
+  <div class="row"><label>YouTube key</label><input id="wizYtKey" type="password" value="${esc($('youtubeKey').value||'')}"></div>
+  <button class="btn sm" id="wizTestYt">Test YouTube setup</button>`,
+  setup:()=>{$('wizInstallYt').onclick=wizInstallYt;
+   $('wizTestYt').onclick=async()=>{wizResults.youtube=await wizTest('/api/credentials/test/youtube',{youtube_api_key:$('wizYtKey').value});};}},
+ {title:'Optional keys',body:()=>`<p>Optional extras — skip any you don't need:</p>
+  <div class="row"><label>ComicVine key</label><input id="wizCvKey" type="password" value="${esc($('comicvineKey').value||'')}" placeholder="comics"></div>
+  <button class="btn sm" id="wizTestCv">Test ComicVine key</button>
+  <div class="row" style="margin-top:12px"><label>Trakt ID</label><input id="wizTrakt" type="password" value="${esc($('traktId').value||'')}" placeholder="optional"></div>
+  <div class="row"><label>OMDb key</label><input id="wizOmdb" type="password" value="${esc($('omdbKey').value||'')}" placeholder="optional"></div>
+  <p class="muted">Trakt/OMDb keys also live in the TMDb &amp; matching card.</p>`,
+  setup:()=>{$('wizTestCv').onclick=async()=>{wizResults.comicvine=await wizTest('/api/credentials/test/comicvine',{comicvine_key:$('wizCvKey').value});};}},
+ {title:'Done',body:()=>{const row=(label,ok,note)=>`<div class="stat" style="margin-bottom:6px"><b>${ok?'✓':'—'} ${label}</b> <span class="muted">${esc(note||'')}</span></div>`;
+  return `<p>Summary — press <b>Save &amp; finish</b> to store everything:</p>
+  ${row('TMDb (video)',!!$('apiKey').value||!!config.env_secrets?.api_key,wizResults.tmdb?.message||'')}
+  ${row('Spotify',!!$('spotifyId').value||!!config.env_secrets?.spotify_client_id,wizResults.spotify?.message||'')}
+  ${row('YouTube Music',!!wizResults.youtube?.ok||!!$('youtubeKey').value,'search links work without either')}
+  ${row('ComicVine',!!$('comicvineKey').value,wizResults.comicvine?.message||'optional')}`;}},
+];
+function renderWizard(){const step=WIZ_STEPS[wizStep];
+ showModal('Setup wizard',`<div class="wiz-steps">${WIZ_STEPS.map((s,i)=>`<span class="chip ${i===wizStep?'active':''}">${i+1}. ${esc(s.title)}</span>`).join('')}</div>
+  <div class="wiz-body">${step.body()}</div>
+  <div id="wizMsg" class="muted" role="status" aria-live="polite"></div>
+  <div style="display:flex;gap:8px;margin-top:16px;align-items:center">
+   ${wizStep>0?'<button class="btn sm" id="wizBack">← Back</button>':''}
+   <span style="flex:1"></span>
+   ${wizStep<WIZ_STEPS.length-1?'<button class="btn sm" id="wizSkip">Skip</button><button class="btn primary sm" id="wizNext">Next →</button>':'<button class="btn primary sm" id="wizFinish">Save &amp; finish</button>'}
+  </div>`);
+ if(step.setup)step.setup();
+ if($('wizBack'))$('wizBack').onclick=()=>{wizCollect(wizStep);wizStep--;renderWizard();};
+ if($('wizSkip'))$('wizSkip').onclick=()=>{wizCollect(wizStep);wizStep++;renderWizard();};
+ if($('wizNext'))$('wizNext').onclick=()=>{wizCollect(wizStep);wizStep++;renderWizard();};
+ if($('wizFinish'))$('wizFinish').onclick=async()=>{wizCollect(4);await saveConfig();await loadConfig();closeModal();toast('Wizard settings saved');};}
+function openWizard(){wizStep=0;for(const k of Object.keys(wizResults))delete wizResults[k];renderWizard();}
+
 $('scanBtn').onclick=doScan;$('pauseBtn').onclick=togglePause;
-$('themeBtn').onclick=async()=>{const c=document.documentElement.dataset.theme;document.documentElement.dataset.theme=c==='Dark'?'Light':'Dark';$('themeBtn').textContent=c==='Dark'?'☀':'☾';await saveConfig();};
-$('settingsBtn').onclick=()=>{const hidden=$('sidebar').classList.toggle('collapsed');$('settingsBtn').setAttribute('aria-expanded',String(!hidden));};$('browseBtn').onclick=()=>browse();$('serverBtn').onclick=showServer;
+$('themeBtn').onclick=async()=>{const order=['Dark','Light','System'];themeMode=order[(order.indexOf(themeMode)+1)%order.length];applyTheme();await saveConfig();toast('Theme: '+themeMode);};
+$('settingsBtn').onclick=()=>{const on=document.querySelector('.app').classList.toggle('settings-mode');if(on)$('sidebar').classList.remove('collapsed');$('settingsBtn').setAttribute('aria-expanded',String(on));$('settingsBtn').textContent=on?'← Results':'⚙ Settings';};
+$('wizardBtn').onclick=openWizard;$('browseBtn').onclick=()=>browse();$('serverBtn').onclick=showServer;
 $('optimizeBtn').onclick=showOptimizer;$('showsBtn').onclick=showShows;$('healthBtn').onclick=showHealth;
 $('errorsBtn').onclick=async()=>{const d=await api('/api/errors');showModal('Persistent error log',d.lines.length?`<pre>${esc(d.lines.join(''))}</pre><p class="muted">${esc(d.path)}</p>`:'<p class="muted">No errors recorded.</p>');};
 $('imdbBtn').onclick=async()=>{const r=await api('/api/imdb/status');if(r.installed){toast(`Dataset already installed (${r.size_mb.toFixed(0)} MB)`);return;}const s=await api('/api/imdb/download',{method:'POST'});toast(s.message||(s.ok?'Download started; watch the status bar.':'Could not start'));};
@@ -315,12 +425,30 @@ $('exportBtn').onclick=()=>{location.href='/api/export?fmt='+$('exportFmt').valu
 $('clearBtn').onclick=async()=>{await api('/api/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({library:libraryKind})});rows=[];renderTable();renderGrid();toast('Cleared');};
 $('confirmBtn').onclick=async()=>{if(!selected.size){toast('Select rows first');return;}const r=await api('/api/results/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:[...selected]})});toast(`Confirmed ${r.confirmed} row(s)`);loadResults();};
 $('search').addEventListener('input',()=>{clearTimeout(window._t);window._t=setTimeout(loadResults,250);});
-$('typeFilter').onchange=loadResults;$('serviceFilter').onchange=loadResults;
+$('typeFilter').onchange=()=>loadResults();$('serviceFilter').onchange=()=>loadResults();
+$('pageSize').onchange=()=>loadResults();
+$('prevPage').onclick=()=>{if(page>0){page--;loadResults(false);}};
+$('nextPage').onclick=()=>{page++;loadResults(false);};
 document.querySelectorAll('#chips .chip').forEach(b=>b.onclick=()=>{const f=b.dataset.f;filters[f]=!filters[f];b.classList.toggle('active',filters[f]);loadResults();});
 document.querySelectorAll('th[data-s]').forEach(th=>th.onclick=()=>{const k=th.dataset.s;sortDir=sortKey===k?-sortDir:1;sortKey=k;renderTable();});
-['source','folder','apiKey','region','workers','exclude','offline','enrich','tvmaze','anilist','anidb','imdbOffline','omdbKey','thetvdbKey','traktId','osKey','reqPerMin','reviewThreshold','currency','budget','maxServices','spotifyId','spotifySecret','spotifyMarket','youtubeKey','comicvineKey','useSpotify','useYTMusic','useDeezer','useAppleMusic','useMusicBrainz','checkAudible','checkSpotifyAB','checkAppleBooks','checkGoogleBooks','checkKindle','checkKobo','checkKindleComics','checkGooglePlayBooks','checkKoboComics'].forEach(id=>$(id).addEventListener('change',saveConfig));
+['source','folder','apiKey','region','workers','exclude','offline','enrich','tvmaze','anilist','anidb','imdbOffline','omdbKey','thetvdbKey','traktId','osKey','reqPerMin','reviewThreshold','currency','budget','maxServices','spotifyId','spotifySecret','spotifyMarket','youtubeKey','comicvineKey','useSpotify','useYTMusic','useDeezer','useAppleMusic','useMusicBrainz','checkAudible','checkSpotifyAB','checkAppleBooks','checkGoogleBooks','checkKindle','checkKobo','checkKindleComics','checkGooglePlayBooks','checkKoboComics','shortCircuitIsrc'].forEach(id=>$(id).addEventListener('change',saveConfig));
 $('libraryKind').addEventListener('change',async()=>{libraryKind=$('libraryKind').value;await saveConfig();applyLibraryKind(true);});
 (async function init(){
  document.querySelectorAll('.row').forEach(row=>{const l=row.querySelector('label'),c=row.querySelector('input,select');if(l&&c&&!c.getAttribute('aria-label'))c.setAttribute('aria-label',l.textContent.trim());});
- await loadConfig();applyLibraryKind(false);connectEvents();const s=await api('/api/status');applyState(s);
- const count=(s.counts&&s.counts[libraryKind])||s.results||0;if(count)loadResults();})();
+ await loadConfig();
+ const urlp=new URLSearchParams(location.search);
+ const urlLib=urlp.get('library');
+ if(['video','music','audiobook','comic'].includes(urlLib)){libraryKind=urlLib;$('libraryKind').value=urlLib;}
+ applyLibraryKind(false);
+ if(urlp.get('type')&&[...$('typeFilter').options].some(o=>o.value===urlp.get('type')))$('typeFilter').value=urlp.get('type');
+ if(urlp.get('q'))$('search').value=urlp.get('q');
+ for(const f of ['streaming','review','duplicates']){if(urlp.get(f)==='1'){filters[f]=true;document.querySelector(`.chip[data-f="${f}"]`)?.classList.add('active');}}
+ if(urlp.get('view')==='grid')setView('grid');
+ if(urlp.get('size')){$('pageSize').value=urlp.get('size');}
+ page=parseInt(urlp.get('page')||'0')||0;
+ urlStateReady=true;
+ connectEvents();const s=await api('/api/status');applyState(s);
+ if(urlp.get('service')&&[...$('serviceFilter').options].some(o=>o.value===urlp.get('service')))$('serviceFilter').value=urlp.get('service');
+ const count=(s.counts&&s.counts[libraryKind])||s.results||0;if(count)loadResults();
+ if(!config.api_key&&!config.spotify_client_id&&!config.env_secrets?.api_key&&!config.env_secrets?.spotify_client_id)
+   toast('Tip: open the Setup wizard (in Source) to add credentials');})();

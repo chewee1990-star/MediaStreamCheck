@@ -33,6 +33,8 @@ from urllib.parse import quote_plus
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+import logging
+from logging.handlers import RotatingFileHandler
 from datetime import datetime, timedelta
 
 import requests
@@ -94,6 +96,15 @@ try:
 except Exception:
     pass
 
+logger = logging.getLogger("streamcheck")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    _log_handler = RotatingFileHandler(
+        LOG_PATH, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    _log_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S"))
+    logger.addHandler(_log_handler)
+    logger.propagate = False
+
 app = Flask(__name__)
 
 
@@ -150,6 +161,34 @@ def save_config(data):
     core._atomic_write_json(core.CONFIG_PATH, data, indent=2)
 
 
+# Secrets may be supplied via environment variables instead of the UI/config
+# file.  When set, they override posted/stored values server-side and are
+# never sent to the browser.
+ENV_SECRETS = {
+    "api_key": "STREAMCHECK_TMDB_API_KEY",
+    "spotify_client_id": "STREAMCHECK_SPOTIFY_ID",
+    "spotify_client_secret": "STREAMCHECK_SPOTIFY_SECRET",
+    "youtube_api_key": "STREAMCHECK_YOUTUBE_API_KEY",
+    "trakt_client_id": "STREAMCHECK_TRAKT_ID",
+    "comicvine_key": "STREAMCHECK_COMICVINE_KEY",
+    "omdb_key": "STREAMCHECK_OMDB_KEY",
+    "opensubtitles_key": "STREAMCHECK_OPENSUBTITLES_KEY",
+}
+
+
+def env_secret_flags():
+    return {key: bool(os.environ.get(env)) for key, env in ENV_SECRETS.items()}
+
+
+def apply_env_secrets(cfg):
+    out = dict(cfg or {})
+    for key, env in ENV_SECRETS.items():
+        value = os.environ.get(env)
+        if value:
+            out[key] = value
+    return out
+
+
 def _db_put(kind, key, payload):
     try:
         DB.put_item(kind, key, payload)
@@ -190,7 +229,8 @@ class EventHub:
         with self.lock:
             self.clients.append(client)
             if self.last is not None:
-                client.put(self.last)
+                _event, payload = self.last
+                client.put(("state", payload))  # snapshots are always "state"
         return client
 
     def unsubscribe(self, client):
@@ -198,12 +238,12 @@ class EventHub:
             if client in self.clients:
                 self.clients.remove(client)
 
-    def publish(self, payload):
+    def publish(self, payload, event="state"):
         with self.lock:
-            self.last = payload
+            self.last = (event, payload)
             for client in list(self.clients):
                 try:
-                    client.put_nowait(payload)
+                    client.put_nowait((event, payload))
                 except queue.Full:
                     pass
 
@@ -284,11 +324,11 @@ def set_rows_for_kind(kind, rows):
         })
 
 
-def publish_state():
+def publish_state(event="state"):
     with STATE_LOCK:
         payload = dict(STATE)
         payload["errors"] = list(STATE["errors"][-40:])
-    HUB.publish(payload)
+    HUB.publish(payload, event)
 
 
 STATE_LOCK = threading.Lock()
@@ -315,12 +355,10 @@ def add_error(message):
         STATE["errors"].append(entry)
         STATE["errors"] = STATE["errors"][-200:]
     try:
-        with ERROR_LOG_LOCK:
-            with open(LOG_PATH, "a", encoding="utf-8") as fh:
-                fh.write(f"{entry['time']}  {entry['message']}\n")
-    except OSError:
+        logger.error(entry["message"])
+    except Exception:
         pass
-    publish_state()
+    HUB.publish({"entry": entry}, "log")
 
 
 _LOOKUP_MEM = {}
@@ -3108,7 +3146,7 @@ def scan_pipeline(adapter, cfg):
                     STATE["current"] += 1
                     STATE["filename"] = os.path.basename(str(label))
                     STATE["results"] = len(rows)
-                publish_state()
+                publish_state("progress")
 
         adapter.mark_duplicates(rows)
         adapter.store(rows)
@@ -3126,7 +3164,7 @@ def scan_pipeline(adapter, cfg):
             STATE["scanning"] = False
             STATE["paused"] = False
             STATE["finished"] = datetime.now().isoformat(timespec="seconds")
-        publish_state()
+        publish_state("done")
 
 
 def scan_library_worker(kind, cfg):
@@ -3527,8 +3565,8 @@ def events():
         try:
             while True:
                 try:
-                    payload = client.get(timeout=10)
-                    yield "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+                    event, payload = client.get(timeout=10)
+                    yield f"event: {event}\ndata: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
                 except queue.Empty:
                     yield ": keepalive\n\n"
         finally:
@@ -3572,16 +3610,120 @@ def get_config():
     }
     for key, value in defaults.items():
         cfg.setdefault(key, value)
+    flags = env_secret_flags()
+    for key, enabled in flags.items():
+        if enabled:
+            cfg[key] = ""
+    cfg["env_secrets"] = flags
     return jsonify(cfg)
 
 
 @app.route("/api/config", methods=["POST"])
 def post_config():
     cfg = load_config()
-    cfg.update(request.get_json(force=True))
+    incoming = request.get_json(force=True) or {}
+    for key, enabled in env_secret_flags().items():
+        if enabled:
+            incoming.pop(key, None)  # env wins; never persist posted secrets over it
+    cfg.update(incoming)
     save_config(cfg)
     TMDB_LIMITER.configure(cfg.get("requests_per_minute", 60))
     return jsonify({"ok": True})
+
+
+def _effective_posted(data, key):
+    value = str((data or {}).get(key) or "").strip()
+    if value:
+        return value
+    return str(apply_env_secrets(load_config()).get(key) or "")
+
+
+@app.route("/api/credentials/test/tmdb", methods=["POST"])
+def test_tmdb_credentials():
+    key = _effective_posted(request.get_json(silent=True), "api_key")
+    if not key:
+        return jsonify({"ok": False, "message": "No TMDb API key entered."})
+    try:
+        ok = bool(engine.validate_api_key(key))
+    except requests.RequestException as exc:
+        return jsonify({"ok": False, "message": f"Connection error: {exc}"})
+    return jsonify({"ok": ok,
+                    "message": "TMDb accepted the key." if ok else "TMDb rejected the key."})
+
+
+@app.route("/api/credentials/test/spotify", methods=["POST"])
+def test_spotify_credentials():
+    data = request.get_json(silent=True) or {}
+    cfg = {
+        "spotify_client_id": _effective_posted(data, "spotify_client_id"),
+        "spotify_client_secret": _effective_posted(data, "spotify_client_secret"),
+    }
+    if not cfg["spotify_client_id"] or not cfg["spotify_client_secret"]:
+        return jsonify({"ok": False,
+                        "message": "Enter both the Client ID and Client Secret."})
+    if data.get("spotify_client_id") or data.get("spotify_client_secret"):
+        with SPOTIFY_LOCK:
+            SPOTIFY_TOKEN["access_token"] = None
+            SPOTIFY_TOKEN["expires_at"] = 0
+    token = spotify_access_token(cfg)
+    if token:
+        return jsonify({"ok": True, "message": "Spotify accepted the credentials."})
+    return jsonify({"ok": False, "message": "Spotify rejected the credentials."})
+
+
+@app.route("/api/credentials/test/youtube", methods=["POST"])
+def test_youtube_credentials():
+    key = _effective_posted(request.get_json(silent=True), "youtube_api_key")
+    if HAVE_YTMUSICAPI:
+        return jsonify({"ok": True,
+                        "message": "ytmusicapi is installed — YouTube Music search is active."})
+    if not key:
+        return jsonify({"ok": False,
+                        "message": "No YouTube API key, and ytmusicapi is not installed. "
+                                   "You can skip this step and use search links."})
+    payload = http_json(
+        "https://www.googleapis.com/youtube/v3/search",
+        params={"part": "snippet", "type": "video", "videoCategoryId": "10",
+                "q": "test", "maxResults": 1, "key": key})
+    if payload and payload.get("items"):
+        return jsonify({"ok": True, "message": "YouTube Data API key accepted."})
+    return jsonify({"ok": False, "message": "YouTube Data API key was not accepted."})
+
+
+@app.route("/api/credentials/test/comicvine", methods=["POST"])
+def test_comicvine_credentials():
+    key = _effective_posted(request.get_json(silent=True), "comicvine_key")
+    if not key:
+        return jsonify({"ok": False, "message": "No ComicVine API key entered."})
+    payload = http_json(
+        "https://comicvine.gamespot.com/api/issues/",
+        params={"api_key": key, "format": "json", "limit": 1},
+        headers={"User-Agent": "StreamCheck/2.0"})
+    if payload and "results" in payload:
+        return jsonify({"ok": True, "message": "ComicVine accepted the key."})
+    return jsonify({"ok": False, "message": "ComicVine did not accept the key."})
+
+
+@app.route("/api/install/ytmusicapi", methods=["POST"])
+def install_ytmusicapi():
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "ytmusicapi"],
+            capture_output=True, text=True, timeout=240)
+    except Exception as exc:
+        return jsonify({"ok": False, "message": str(exc)}), 500
+    tail = ((result.stdout or "") + (result.stderr or ""))[-800:]
+    if result.returncode != 0:
+        return jsonify({"ok": False, "message": "Install failed.", "output": tail}), 500
+    try:
+        import importlib
+        module = importlib.import_module("ytmusicapi")
+        globals()["ytmusicapi"] = module
+        globals()["HAVE_YTMUSICAPI"] = True
+    except Exception as exc:
+        return jsonify({"ok": False, "message": f"Installed but import failed: {exc}",
+                        "output": tail}), 500
+    return jsonify({"ok": True, "message": "ytmusicapi installed and active.", "output": tail})
 
 
 def list_drives():
@@ -3697,7 +3839,7 @@ def start_scan():
         if STATE["scanning"]:
             return jsonify({"ok": False, "message": "Scan already running"}), 409
     threading.Thread(
-        target=scan_worker, args=(request.get_json(force=True) or load_config(),),
+        target=scan_worker, args=(apply_env_secrets(request.get_json(force=True) or load_config()),),
         daemon=True,
     ).start()
     return jsonify({"ok": True})
@@ -4029,7 +4171,7 @@ def show_episodes():
 def rematch():
     data = request.get_json(force=True)
     path = data.get("filepath", "")
-    cfg = load_config()
+    cfg = apply_env_secrets(load_config())
     kind = str(data.get("library") or "").lower()
     if kind not in LIBRARY_KINDS:
         kind = "video"
@@ -4155,7 +4297,8 @@ TMDB_LIMITER.configure(load_config().get("requests_per_minute", 60))
 restore_cached_results()
 publish_state()   # give SSE clients an immediate snapshot on connect
 
-if __name__ == "__main__":
+def cli():
+    """Console entry point (`streamcheck-web`, see pyproject.toml)."""
     print(f"StreamCheck Web running at http://{HOST}:{PORT}")
     if TOKEN:
         print("Token auth enabled — open with ?token=YOUR_TOKEN")
@@ -4165,3 +4308,7 @@ if __name__ == "__main__":
         waitress.serve(app, host=HOST, port=PORT, threads=8)
     else:
         app.run(host=HOST, port=PORT, debug=False, threaded=True)
+
+
+if __name__ == "__main__":
+    cli()

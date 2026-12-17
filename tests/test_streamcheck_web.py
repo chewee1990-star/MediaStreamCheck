@@ -461,6 +461,57 @@ class WebApiTests(unittest.TestCase):
         finally:
             web.google_books_search, web.open_library_search = old_gb, old_ol
 
+    def test_32_env_secrets(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, {
+                "STREAMCHECK_SPOTIFY_SECRET": "env-secret-xyz",
+                "STREAMCHECK_TMDB_API_KEY": "env-tmdb"}):
+            data = self.client.get("/api/config").get_json()
+            self.assertTrue(data["env_secrets"]["spotify_client_secret"])
+            self.assertEqual(data["spotify_client_secret"], "")
+            self.assertEqual(data["api_key"], "")
+            effective = web.apply_env_secrets({})
+            self.assertEqual(effective["spotify_client_secret"], "env-secret-xyz")
+            # POST must not overwrite env-backed keys on disk
+            self.client.post("/api/config", json={
+                "spotify_client_secret": "posted-value", "currency": "£"})
+            with open(core.CONFIG_PATH, encoding="utf-8") as fh:
+                self.assertNotEqual(
+                    json.load(fh).get("spotify_client_secret"), "posted-value")
+
+    def test_33_credential_endpoints(self):
+        old_validate = web.engine.validate_api_key
+        web.engine.validate_api_key = lambda k: k == "good-key"
+        try:
+            r = self.client.post("/api/credentials/test/tmdb",
+                                 json={"api_key": "bad"})
+            self.assertFalse(r.get_json()["ok"])
+            r = self.client.post("/api/credentials/test/tmdb",
+                                 json={"api_key": "good-key"})
+            self.assertTrue(r.get_json()["ok"])
+            r = self.client.post("/api/credentials/test/spotify", json={})
+            self.assertFalse(r.get_json()["ok"])
+            r = self.client.post("/api/credentials/test/youtube", json={})
+            self.assertIn("ok", r.get_json())
+        finally:
+            web.engine.validate_api_key = old_validate
+
+    def test_34_typed_sse_and_logging(self):
+        import logging
+        from logging.handlers import RotatingFileHandler
+        self.assertTrue(any(isinstance(h, RotatingFileHandler)
+                            for h in web.logger.handlers))
+        r = self.client.get("/api/events", buffered=False)
+        first = next(r.response)
+        self.assertTrue(first.startswith(b"event: state"), first[:60])
+        r.close()
+        before = ""
+        if os.path.exists(web.LOG_PATH):
+            before = open(web.LOG_PATH, encoding="utf-8").read()
+        web.add_error("phase4 logger test")
+        after = open(web.LOG_PATH, encoding="utf-8").read()
+        self.assertIn("phase4 logger test", after[len(before):])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

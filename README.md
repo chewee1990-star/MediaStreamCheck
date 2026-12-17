@@ -14,7 +14,7 @@ touching your main Python installation's settings directory.
 | `source\StreamCheckWeb.py` | Flask + SSE web application (the supported UI) |
 | `source\templates\index.html` | Page template |
 | `source\static\app.js` / `app.css` | Frontend script and styles |
-| `tests\test_streamcheck_web.py` | API test suite (31 tests) |
+| `tests\test_streamcheck_web.py` | API test suite (34 tests) |
 
 This folder is the single canonical copy of the project and is version
 controlled with git (`data\` runtime files are git-ignored).
@@ -39,7 +39,7 @@ cd "C:\Users\joshw\Downloads\StreamCheck-Backup"
 
 py -3.11 RUN.py install    # install dependencies once
 py -3.11 RUN.py web        # web UI, opens browser
-py -3.11 RUN.py tests      # 31 API tests
+py -3.11 RUN.py tests      # 34 API tests
 py -3.11 RUN.py doctor     # check versions and paths
 ```
 
@@ -53,6 +53,15 @@ does not have these packages installed.
 | `STREAMCHECK_PORT` | Web server port | `8766` |
 | `STREAMCHECK_HOST` | Bind address | `127.0.0.1` |
 | `STREAMCHECK_TOKEN` | Require a token (`/?token=...`) | none |
+| `STREAMCHECK_TMDB_API_KEY` | TMDb key (overrides UI/config) | — |
+| `STREAMCHECK_SPOTIFY_ID` / `STREAMCHECK_SPOTIFY_SECRET` | Spotify credentials | — |
+| `STREAMCHECK_YOUTUBE_API_KEY` | YouTube Data API key | — |
+| `STREAMCHECK_COMICVINE_KEY` | ComicVine key | — |
+| `STREAMCHECK_TRAKT_ID`, `STREAMCHECK_OMDB_KEY`, `STREAMCHECK_OPENSUBTITLES_KEY` | Optional service keys | — |
+
+Secrets set via environment variables override the UI/config values and are
+never sent to the browser. Use the **🧙 Setup wizard** button (Source card)
+for guided, tested credential entry instead.
 
 Example LAN use:
 
@@ -71,11 +80,20 @@ Optional: ytmusicapi (confirmed YouTube Music search), pypdf (PDF comic metadata
 The web app degrades gracefully if the optional packages are missing.
 (Desktop-only packages such as plyer/tkinterdnd2 are no longer needed.)
 
+Alternatively install as a package: `py -3.11 -m pip install .` provides the
+`streamcheck-web` console command (see `pyproject.toml`). CI
+(`.github/workflows/ci.yml`) runs compile + the test suite on every push.
+
 ## Web UI features
 
-- SSE progress (no polling), pause/resume, per-file error log
+- Typed SSE events (state/progress/log/done, no polling), pause/resume,
+  rotating per-file error log (`errors.log`, 1 MB × 3)
 - Folder browser (all drives + network shares), Plex/Jellyfin servers
+- Settings view (⚙ button), setup wizard for credentials, dark/light/system themes
+- URL reflects library/filters/view/page; paginated results (50/100/200 per page)
 - Table and poster/artwork grid, bulk confirm for low-confidence matches
+- Storage in SQLite (`streamcheck.db`): legacy JSON caches import automatically
+  on first run; completed scan rows persist per file, so scans are resumable
 - Matching sources: TMDb, TVmaze, TheTVDB, Trakt, AniDB, OMDb, AniDB,
   OpenSubtitles hash, local IMDb dataset, NFO/MKV tags, Plex/Jellyfin GUIDs
 
@@ -109,6 +127,7 @@ frontend renders every library from one config-driven view definition.
 - CSV / JSON / XLSX export
 
 Run `py -3.11 RUN.py tests` after any change to confirm the API still works.
+
 
 
 
