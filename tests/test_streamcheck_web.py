@@ -929,8 +929,9 @@ class WebApiTests(unittest.TestCase):
             data = r.get_json()
             self.assertFalse(data["ok"])
             self.assertIn("rejected", data["message"])
+            fake_jwt = "eyJhbGciOiJIUzI1NiJ9." + "a" * 80 + ".sig"
             r = self.client.post("/api/credentials/test/tmdb",
-                                 json={"api_key": "eyJhbGciOiJIUzI1NiJ9.x.y"})
+                                 json={"api_key": fake_jwt})
             self.assertIn("v4 Read Access Token", r.get_json()["message"])
             # Timeout surfaces quickly as a clear message, not a hang.
             def raising_get(*a, **k):
@@ -980,7 +981,7 @@ class WebApiTests(unittest.TestCase):
         stored["spotify_client_id"] = "spot-id"
         web.save_config(stored)
         try:
-            r = self.client.get("/api/credentials/export")
+            r = self.client.get("/api/credentials/export", headers={"X-Requested-With": "fetch"})
             self.assertEqual(r.status_code, 200)
             self.assertIn("attachment", r.headers.get("Content-Disposition", ""))
             data = r.get_json()
@@ -993,7 +994,7 @@ class WebApiTests(unittest.TestCase):
             self.assertTrue(data["ok"])
             self.assertIn("api_key", data["imported"])
             self.assertNotIn("spotify_client_id", data["imported"])
-            data = self.client.get("/api/credentials/export").get_json()
+            data = self.client.get("/api/credentials/export", headers={"X-Requested-With": "fetch"}).get_json()
             self.assertEqual(data["keys"]["api_key"], "new-tmdb-key")
             self.assertEqual(data["keys"]["spotify_client_id"], "spot-id")
             # Env-managed keys win and are reported as skipped.
@@ -1127,6 +1128,93 @@ class WebApiTests(unittest.TestCase):
         src = open(os.path.join(ROOT, "source", "StreamCheckWeb.py"),
                    encoding="utf-8").read()
         self.assertIn("current=0, total=len(units)", src)
+
+    def test_60_review_fixes(self):
+        # Quality facet label never exceeds 100.
+        perfect = {"filepath": r"C:\v\Perfect.mkv", "codec": "hevc",
+                   "resolution": "2160p", "file_size": 20 * 1024**3,
+                   "runtime": 7200, "video_bitrate": 25_000_000,
+                   "audio_codecs": ["dts"], "audio_bitrate": 768000,
+                   "type": "Film"}
+        self.assertEqual(web.media_quality_score(perfect, "video"), 100)
+        vals = web.row_analysis_values(perfect, "video")
+        self.assertEqual(vals["quality_score"], ["100"])
+        # Music codec labels strip the embedded bitrate ("MP3 192 kbps").
+        mrow = {"filepath": r"C:\m\a.mp3", "codec": "MP3 192 kbps",
+                "bitrate": 192000, "duration_sec": 180, "file_size": 1000}
+        self.assertEqual(web.row_analysis_values(mrow, "music")["codec"], ["MP3"])
+        # Credential export requires the fetch header.
+        self.assertEqual(self.client.get("/api/credentials/export").status_code, 403)
+        # Long non-JWT TMDb keys are rejected, not mislabeled as v4 tokens.
+        class FakeResponse:
+            status_code = 401
+
+        old_get = web.requests.get
+        web.requests.get = lambda *a, **k: FakeResponse()
+        try:
+            r = self.client.post("/api/credentials/test/tmdb",
+                                 json={"api_key": "x" * 70})
+            self.assertIn("rejected", r.get_json()["message"])
+            self.assertNotIn("v4", r.get_json()["message"])
+        finally:
+            web.requests.get = old_get
+        # Probe endpoint chunks with offset/limit.
+        if web.shutil_which("ffprobe"):
+            old_rows = web.MUSIC_ROWS
+            targets = []
+            for i in range(3):
+                p = os.path.join(BASE, f"probe{i}.mp3")
+                with open(p, "wb") as fh:
+                    fh.write(b"fake")
+                targets.append(p)
+            web.MUSIC_ROWS = [{"filepath": p, "title": "F", "matched": "F",
+                               "type": "Music", "file_size": 4,
+                               "codec": "MP3"} for p in targets]
+            try:
+                r = self.client.post("/api/analysis/probe", json={
+                    "library": "music", "offset": 0, "limit": 2}).get_json()
+                self.assertFalse(r["done"])
+                self.assertEqual(r["next_offset"], 2)
+                self.assertEqual(r["total"], 3)
+                r = self.client.post("/api/analysis/probe", json={
+                    "library": "music", "offset": 2, "limit": 2}).get_json()
+                self.assertTrue(r["done"])
+            finally:
+                web.MUSIC_ROWS = old_rows
+
+    def test_61_cancel_keeps_previous_results(self):
+        stored_calls = []
+
+        def fake_process(unit, cfg, index, total):
+            if index == 2:
+                web.engine.cancel_event.set()
+            return {"filepath": unit, "title": unit}
+
+        adapter = web.LibraryAdapter(
+            kind="music",
+            collect=lambda cfg: ["a.mp3", "b.mp3", "c.mp3"],
+            process=fake_process,
+            error_row=lambda u, c, e: {"filepath": str(u)},
+            mark_duplicates=lambda rows: None,
+            store=lambda rows: stored_calls.append(list(rows)),
+            save_cache=lambda: None,
+            load_cache=lambda cfg: None,
+        )
+        old_get_adapter = web.get_adapter
+        old_state = {k: web.STATE.get(k) for k in
+                     ("scanning", "message", "current", "total")}
+        web.get_adapter = lambda kind: adapter
+        try:
+            web.scan_pipeline(adapter, {"library_kind": "music", "workers": 1,
+                                        "source": "Folder"})
+            self.assertEqual(stored_calls, [])
+            self.assertTrue(web.STATE["message"].startswith("Cancelled"))
+            self.assertFalse(web.STATE["scanning"])
+        finally:
+            web.get_adapter = old_get_adapter
+            web.STATE.update(old_state)
+            web.engine.cancel_event.clear()
+            web.PAUSE_EVENT.set()
 
 
 if __name__ == "__main__":

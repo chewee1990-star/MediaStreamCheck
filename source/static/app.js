@@ -1110,12 +1110,17 @@ function bindQueueUI() {
   $("densityGrouped").onclick = () => {
     density = "grouped";
     setView("table");
+    renderQueue();
   };
   $("densityFlat").onclick = () => {
     density = "flat";
     setView("table");
+    renderQueue();
   };
-  $("densityGrid").onclick = () => setView("grid");
+  $("densityGrid").onclick = () => {
+    setView("grid");
+    renderQueue();
+  };
   $("bulkConfirmBtn").onclick = async () => {
     if (!selected.size) return;
     const paths = [...selected];
@@ -1185,7 +1190,7 @@ function bindKeyboard() {
         t.isContentEditable);
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key;
-    if (mod && !e.shiftKey && !e.altKey) {
+    if (mod && !e.shiftKey && !e.altKey && !modalOpen) {
       const lk = String(key).toLowerCase();
       if (lk === "k") {
         e.preventDefault();
@@ -2289,7 +2294,7 @@ async function drawAnalyserPlot() {
   }
   ctx.globalAlpha = 1;
   $("plotInfo").textContent =
-    `${d.total} points · ${PLOT_METRICS.find(([v]) => v === x)[1]} vs ` +
+    `${d.shown ?? d.points.length} of ${d.total} points shown · ${PLOT_METRICS.find(([v]) => v === x)[1]} vs ` +
     `${PLOT_METRICS.find(([v]) => v === y)[1]}${log(x) || log(y) ? " (log scale)" : ""} · click a point to open it`;
 }
 async function probeLibrary(btn) {
@@ -2305,12 +2310,24 @@ async function probeLibrary(btn) {
   btn.disabled = true;
   btn.textContent = "Probing…";
   try {
-    const r = await api("/api/analysis/probe", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ library: libraryKind }),
-    });
-    toast(`Probed ${r.probed} file(s), ${r.failed} failed`);
+    let offset = 0,
+      probed = 0,
+      failed = 0,
+      total = 0;
+    for (;;) {
+      const r = await api("/api/analysis/probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ library: libraryKind, offset, limit: 500 }),
+      });
+      probed += r.probed;
+      failed += r.failed;
+      total = r.total;
+      offset = r.next_offset;
+      btn.textContent = `Probing… ${offset}/${total}`;
+      if (r.done) break;
+    }
+    toast(`Probed ${probed} file(s), ${failed} failed`);
     showAnalyser();
   } catch (e) {
     toast("Probe failed: " + e.message);
@@ -2616,7 +2633,9 @@ async function wizInstallYt() {
   }
 }
 function wizCollect(step) {
-  if (step === 1 && $("wizApiKey")) $("apiKey").value = $("wizApiKey").value;
+  // Don't persist a key whose test just failed into the settings field.
+  if (step === 1 && $("wizApiKey") && wizResults.tmdb?.ok !== false)
+    $("apiKey").value = $("wizApiKey").value;
   if (step === 2) {
     if ($("wizSpotId")) $("spotifyId").value = $("wizSpotId").value;
     if ($("wizSpotSecret")) $("spotifySecret").value = $("wizSpotSecret").value;
@@ -2820,8 +2839,23 @@ $("region").addEventListener("change", () => {
   $("regionTop").value = $("region").value;
 });
 $("wizardBtn").onclick = openWizard;
-$("exportKeysBtn").onclick = () => {
-  location.href = "/api/credentials/export";
+$("exportKeysBtn").onclick = async () => {
+  try {
+    const resp = await fetch("/api/credentials/export", {
+      headers: { "X-Requested-With": "fetch" },
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    const blob = await resp.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "streamcheck-credentials.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+    const msg = $("keysMsg");
+    if (msg) msg.textContent = "Key file downloaded — keep it private.";
+  } catch (e) {
+    toast("Export failed: " + e.message);
+  }
 };
 $("importKeysBtn").onclick = () => $("importKeysFile").click();
 $("importKeysFile").onchange = async (e) => {

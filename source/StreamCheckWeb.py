@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "3.0.2"
+APP_VERSION = "3.0.3"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -484,6 +484,7 @@ STATE_LOCK = threading.Lock()
 ERROR_LOG = []
 ERROR_LOG_LOCK = threading.Lock()
 PAUSE_EVENT = threading.Event()   # set = running, clear = paused
+PAUSE_EVENT.set()
 NEGATIVE_CACHE = set()
 NEGATIVE_LOCK = threading.Lock()
 
@@ -2272,6 +2273,7 @@ def _save_library_cache(kind):
 
 
 def process_music_file(path, cfg):
+    PAUSE_EVENT.wait()
     if engine.cancel_event.is_set():
         return None
     fingerprint = _provider_fingerprint(cfg, "music")
@@ -2302,6 +2304,7 @@ def process_music_file(path, cfg):
 
 
 def process_audiobook_book(book, cfg):
+    PAUSE_EVENT.wait()
     if engine.cancel_event.is_set():
         return None
     if not isinstance(book, Item):
@@ -2333,6 +2336,7 @@ def process_audiobook_book(book, cfg):
 
 
 def process_comic_file(path, cfg):
+    PAUSE_EVENT.wait()
     if engine.cancel_event.is_set():
         return None
     fingerprint = _provider_fingerprint(cfg, "comic")
@@ -2630,6 +2634,9 @@ def tmdb_watch_hits_from_row(row):
 
 
 def _video_process(path, cfg, index, total):
+    PAUSE_EVENT.wait()
+    if engine.cancel_event.is_set():
+        return None
     row = engine._process_file(
         path, index, total, cfg.get("api_key", ""),
         (cfg.get("region") or "GB").upper(), bool(cfg.get("offline", False)),
@@ -2781,13 +2788,21 @@ def scan_pipeline(adapter, cfg):
                     STATE["results"] = len(rows)
                 publish_state("progress")
 
-        adapter.mark_duplicates(rows)
-        adapter.store(rows)
-        adapter.save_cache()
-        with STATE_LOCK:
-            STATE["message"] = (
-                f"Done — {len(rows)} title(s)" if kind == "video"
-                else f"Done — {len(rows)} {kind} title(s)")
+        if engine.cancel_event.is_set():
+            # Keep the previous library intact: per-file cache entries were
+            # already saved during processing, so a rescan resumes cheaply.
+            with STATE_LOCK:
+                STATE["message"] = (
+                    f"Cancelled — scan stopped at {STATE['current']} of "
+                    f"{STATE['total']}; previous results kept")
+        else:
+            adapter.mark_duplicates(rows)
+            adapter.store(rows)
+            adapter.save_cache()
+            with STATE_LOCK:
+                STATE["message"] = (
+                    f"Done — {len(rows)} title(s)" if kind == "video"
+                    else f"Done — {len(rows)} {kind} title(s)")
     except Exception as exc:
         add_error(f"Scan failed: {exc}")
         with STATE_LOCK:
@@ -3436,7 +3451,7 @@ def test_tmdb_credentials():
     key = _effective_posted(request.get_json(silent=True), "api_key")
     if not key:
         return jsonify({"ok": False, "message": "No TMDb API key entered."})
-    if (key.startswith("eyJ") and key.count(".") >= 2) or len(key) > 60:
+    if re.fullmatch(r"eyJ[\w\-]+\.[\w\-]+\.[\w\-]+", key) and len(key) > 80:
         return jsonify({"ok": False,
                         "message": "That looks like a v4 Read Access Token. "
                                    "This app needs the v3 API Key (32 characters) "
@@ -3533,6 +3548,10 @@ SERVER_TOKEN_KEYS = ("plex_token", "jellyfin_token")
 
 @app.route("/api/credentials/export")
 def export_credentials():
+    # Secrets must not be fetchable by a bare navigation/other local page:
+    # require the same X-Requested-With header the app's fetch calls send.
+    if request.headers.get("X-Requested-With") != "fetch":
+        return jsonify({"ok": False, "message": "Use Export keys in Settings."}), 403
     """Download all API keys as JSON so they can be carried between
     installs/versions (snapshots exclude the data folder on purpose)."""
     cfg = apply_env_secrets(load_config())
@@ -4545,7 +4564,8 @@ def row_analysis_values(row, kind):
     path = str(row.get("filepath") or "")
     if "." in path:
         ext = path.rsplit(".", 1)[-1].upper()
-    codec = str(row.get("codec") or "").strip()
+    codec = re.sub(r"\s+\d+\s*kbps$", "", str(row.get("codec") or "").strip(),
+                   flags=re.IGNORECASE).strip()
     score = media_quality_score(row, kind)
     audio_codecs = [str(x) for x in (row.get("audio_codecs") or []) if str(x).strip()]
     if not audio_codecs and kind in ("music", "audiobook") and codec:
@@ -4563,7 +4583,7 @@ def row_analysis_values(row, kind):
         "duration_group": [_duration_bucket(_row_duration_sec(row))],
         "bitrate_group": [_bitrate_bucket(_row_bitrate_bps(row))],
         "quality_grade": [_quality_grade(score)],
-        "quality_score": [f"{score // 10 * 10}–{score // 10 * 10 + 9}"],
+        "quality_score": ["100" if score >= 100 else f"{score // 10 * 10}–{score // 10 * 10 + 9}"],
         "audio_language": [_clean_lang(x) for x in dict.fromkeys(row.get("audio_languages") or [])] or ["Unknown"],
         "subtitle_language": [_clean_lang(x) for x in dict.fromkeys(row.get("subtitle_languages") or [])] or ["Unknown"],
         "type": [str(row.get("type") or kind.title())],
@@ -4709,7 +4729,7 @@ def analysis_plot():
         step = total / 5000
         points = [points[int(i * step)] for i in range(5000)]
     return jsonify({"kind": kind, "x": x_metric, "y": y_metric,
-                    "total": total, "points": points})
+                    "total": total, "shown": len(points), "points": points})
 
 
 def ffprobe_streams(path):
@@ -4782,9 +4802,20 @@ def analysis_probe():
     rows = {r.get("filepath"): r for r in rows_for_kind(kind) if r.get("filepath")}
     wanted = data.get("paths")
     if isinstance(wanted, list) and wanted:
-        targets = [p for p in wanted if p in rows]
+        all_targets = [p for p in wanted if p in rows]
+        offset = 0
     else:
-        targets = list(rows)
+        all_targets = list(rows)
+        try:
+            offset = max(0, int(data.get("offset") or 0))
+        except (TypeError, ValueError):
+            offset = 0
+    try:
+        limit = max(1, min(2000, int(data.get("limit") or 500)))
+    except (TypeError, ValueError):
+        limit = 500
+    targets = all_targets[offset:offset + limit]
+    next_offset = offset + len(targets)
     probed = {"n": 0, "failed": 0}
 
     def _probe(path):
@@ -4806,7 +4837,9 @@ def analysis_probe():
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(_probe, targets))
     return jsonify({"ok": True, "probed": probed["n"], "failed": probed["failed"],
-                    "total": len(targets)})
+                    "total": len(all_targets), "offset": offset,
+                    "next_offset": next_offset,
+                    "done": next_offset >= len(all_targets)})
 
 
 def _make_pdf_bytes(title, lines):
@@ -5299,7 +5332,7 @@ def cli():
     url = f"http://{HOST}:{PORT}" + (f"/?token={TOKEN}" if TOKEN else "")
     threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     if HAVE_WAITRESS:
-        waitress.serve(app, host=HOST, port=PORT, threads=8)
+        waitress.serve(app, host=HOST, port=PORT, threads=32)
     else:
         app.run(host=HOST, port=PORT, debug=False, threaded=True)
 

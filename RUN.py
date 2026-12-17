@@ -95,7 +95,7 @@ def run_web():
         url + (f"/?token={token}" if token else "")
     )).start()
     if web.HAVE_WAITRESS:
-        web.waitress.serve(web.app, host=host, port=port, threads=8)
+        web.waitress.serve(web.app, host=host, port=port, threads=32)
     else:
         web.app.run(host=host, port=port, debug=False, threaded=True)
 
