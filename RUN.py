@@ -64,10 +64,29 @@ def ensure_dependencies():
 
 
 def run_web():
+    import socket
+
     import StreamCheckWeb as web
     port = int(os.environ.get("STREAMCHECK_PORT", web.PORT))
     host = os.environ.get("STREAMCHECK_HOST", web.HOST)
     url = f"http://{host}:{port}"
+    # Refuse to start a second copy: on Windows both can bind the same port
+    # (SO_REUSEADDR), and requests then randomly hit a stale process running
+    # old code. A connect probe is reliable where a bind probe is not.
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(2)
+    try:
+        probe_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+        occupied = probe.connect_ex((probe_host, port)) == 0
+    except OSError:
+        occupied = False
+    finally:
+        probe.close()
+    if occupied:
+        print(f"StreamCheck is already running at {url}.")
+        print("Close the other StreamCheck window/process first, then retry.")
+        webbrowser.open(url + (f"/?token={web.TOKEN}" if web.TOKEN else ""))
+        return 1
     token = web.TOKEN
     print(f"Web UI: {url}")
     if token:

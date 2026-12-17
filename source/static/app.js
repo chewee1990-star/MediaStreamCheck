@@ -1403,10 +1403,10 @@ function mediaPlayerHtml(r) {
   const ext = p.includes(".") ? p.split(".").pop().toLowerCase() : "";
   const src = "/api/media?path=" + encodeURIComponent(p);
   if (["mp3", "m4a", "aac", "ogg", "opus", "wav", "flac"].includes(ext))
-    return `<audio class="player" controls preload="metadata" src="${esc(src)}"></audio>
+    return `<audio class="player" controls preload="metadata" src="${esc(src)}" onerror="this.nextElementSibling.textContent='Preview failed to load — the file may have moved, or the app needs a restart.'"></audio>
   <p class="muted player-note">Preview the actual file before deciding.</p>`;
   if (["mp4", "webm", "mov", "m4v", "mkv", "avi"].includes(ext))
-    return `<video class="player" controls preload="metadata" src="${esc(src)}"></video>
+    return `<video class="player" controls preload="metadata" src="${esc(src)}" onerror="this.nextElementSibling.textContent='Preview failed to load — the file may have moved, or the app needs a restart.'"></video>
   <p class="muted player-note">${
     ext === "mkv" || ext === "avi"
       ? "Some MKV/AVI files can't play in the browser — use Open Folder if nothing plays."
