@@ -353,6 +353,19 @@ function renderSubsList() {
     };
   });
 }
+async function drillToQueue(bucket, filepath) {
+  queue = bucket;
+  page = 0;
+  document
+    .querySelectorAll(".rail-item[data-queue]")
+    .forEach((b) => b.classList.toggle("active", b.dataset.queue === bucket));
+  showStep(2);
+  await loadResults();
+  if (filepath) {
+    const idx = displayRows.findIndex((r) => r.filepath === filepath);
+    if (idx >= 0) selectRow(idx);
+  }
+}
 async function renderReport() {
   const el = $("reportContent");
   if (!el) return;
@@ -366,22 +379,57 @@ async function renderReport() {
       needs_review: "Needs Review",
       error: "Errors",
     };
+    if (!d.total) {
+      el.innerHTML = `<div class="empty"><h2>No titles scanned yet</h2>
+        <p>Run a scan to build your availability report — matches, sizes and streaming verdicts will appear here.</p>
+        <button class="btn primary sm" id="reportScanBtn">Go to Sources &amp; Scan →</button></div>`;
+      $("reportScanBtn").onclick = () => showStep(1);
+      return;
+    }
+    const shelfHtml = (bucket) => {
+      const items = (d.shelves || {})[bucket] || [];
+      if (!items.length) return "";
+      return `<section class="shelf"><h3>${esc(bucketLabel[bucket] || bucket)} <span class="muted">— largest first</span></h3><div class="shelf-row">
+      ${items
+        .map((it) => {
+          const art = proxyArt(it.artwork);
+          const plats = (it.platforms || []).slice(0, 3).join(" · ");
+          return `<button type="button" class="shelf-card" data-drill="${esc(bucket)}" data-filepath="${esc(it.filepath || "")}">
+        ${art ? `<img loading="lazy" src="${esc(art)}" alt="">` : '<div class="shelf-thumb">◈</div>'}
+        <span class="shelf-title">${esc(it.title || "")}</span>
+        <span class="shelf-meta mono">${esc(it.year || "")} · ${fmtBytes(it.bytes)}${it.format ? " · " + esc(it.format) : ""}</span>
+        ${plats ? `<span class="shelf-plats">${esc(plats)}</span>` : ""}
+      </button>`;
+        })
+        .join("")}
+      </div></section>`;
+    };
     el.innerHTML = `<div class="report-banner"><div><h2>Availability Report</h2>
       <p><b>${d.total} titles</b> scanned in ${esc(d.region)} region · <b>${fmtBytes(d.reclaimable_bytes)}</b> safe to free up</p>
       <p class="muted">Last updated ${esc(d.last_updated || "—")}</p></div>
       <div style="display:flex;gap:8px"><button class="btn sm" id="reportCsvBtn">Export CSV</button><button class="btn sm" id="reportPdfBtn">Export PDF</button></div></div>
+      ${d.buckets.needs_review?.count ? `<div class="warnbox" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span><b>${d.buckets.needs_review.count} items need review</b> before their verdicts can be trusted.</span><button class="btn sm" data-drill="needs_review">Review them →</button></div>` : ""}
+      <div class="report-buckets">
       ${Object.entries(d.buckets)
         .map(
           ([b, v]) =>
-            `<div class="stat" style="margin-bottom:8px"><b>${bucketLabel[b] || b}</b> — ${v.count} items · ${fmtBytes(v.bytes)}</div>`,
+            `<button type="button" class="stat report-bucket" data-drill="${esc(b)}"><b>${bucketLabel[b] || b}</b><span class="mono">${v.count} items · ${fmtBytes(v.bytes)}</span></button>`,
         )
-        .join("")}`;
+        .join("")}
+      ${d.duplicates ? `<button type="button" class="stat report-bucket" data-drill="duplicates"><b>Duplicates</b><span class="mono">${d.duplicates} items</span></button>` : ""}
+      </div>
+      ${shelfHtml("safe_to_delete")}
+      ${shelfHtml("rent_or_buy")}
+      ${shelfHtml("keep_local")}`;
     $("reportCsvBtn").onclick = () => {
       location.href = "/api/export?fmt=csv&library=" + libraryKind;
     };
     $("reportPdfBtn").onclick = () => {
       location.href = "/api/report/pdf?library=" + libraryKind;
     };
+    el.querySelectorAll("[data-drill]").forEach((b) => {
+      b.onclick = () => drillToQueue(b.dataset.drill, b.dataset.filepath || null);
+    });
   } catch (e) {
     el.innerHTML = `<p class="muted">Could not load report: ${esc(e.message)}</p>`;
   }

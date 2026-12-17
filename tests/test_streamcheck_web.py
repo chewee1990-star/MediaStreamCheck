@@ -861,6 +861,41 @@ class WebApiTests(unittest.TestCase):
         finally:
             web.deezer_track_search = old_deezer
 
+    def test_50_candidates_confirm_video(self):
+        old_rows = web.engine.all_results
+        path = r"C:\v\Film (2020).mkv"
+        row = {"filepath": path, "title": "Film", "matched": "Film (2020)",
+               "type": "Film", "year": "2020", "providers": "",
+               "provider_names": [], "streaming_names": [],
+               "rent_buy_names": [], "on_streaming": False, "tmdb_id": 42,
+               "match_confidence": 40, "needs_review": True, "file_size": 100,
+               "service_links": {}, "poster_path": "", "runtime": 100}
+        web.engine.all_results = [dict(row)]
+        web.engine._fetch_tmdb_by_id = lambda *a, **k: {
+            "id": 43, "title": "Film Returns", "year": "2021"}
+        web.engine._cached_provider = lambda *a, **k: {
+            "description": "Subscription: Netflix", "streaming": True,
+            "names": ["Netflix"], "streaming_names": ["Netflix"],
+            "rent_buy_names": [], "url": "https://tmdb.example/watch",
+            "region": "GB"}
+        web.engine._service_links = lambda *a, **k: {}
+        try:
+            r = self.client.post("/api/candidates/confirm", json={
+                "library": "video", "path": path, "candidate_id": "43"})
+            self.assertEqual(r.status_code, 200)
+            data = r.get_json()
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["matched"], "Film Returns (2021)")
+            rows = self.client.get("/api/results?library=video").get_json()
+            self.assertEqual(rows[0]["tmdb_id"], 43)
+            self.assertFalse(rows[0]["needs_review"])
+            self.assertEqual(rows[0]["match_confidence"], 100)
+        finally:
+            web.engine.all_results = old_rows
+            for attr in ("_fetch_tmdb_by_id", "_cached_provider", "_service_links"):
+                if attr in web.engine.__dict__:
+                    del web.engine.__dict__[attr]
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1119,6 +1119,82 @@ body[data-step="2"] #workspaceView {
   background: var(--rent-bg);
   border-color: var(--rent);
 }
+.report-buckets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin: 12px 0;
+}
+.report-bucket {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.report-bucket:hover {
+  border-color: var(--primary);
+}
+.shelf {
+  margin-top: 18px;
+}
+.shelf h3 {
+  font-size: 13px;
+  margin: 0 0 8px;
+}
+.shelf-row {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 8px;
+}
+.shelf-card {
+  flex: 0 0 168px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px;
+  cursor: pointer;
+  color: var(--text);
+  font: inherit;
+}
+.shelf-card:hover {
+  border-color: var(--primary);
+}
+.shelf-card img,
+.shelf-thumb {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  border-radius: 8px;
+  background: var(--surface2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 28px;
+  color: var(--muted);
+}
+.shelf-title {
+  font-weight: 600;
+  font-size: 13px;
+  line-height: 1.25;
+}
+.shelf-meta {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.shelf-plats {
+  color: var(--muted);
+  font-size: 11px;
+}
 .warnbox {
   border: 1px solid var(--warn);
   background: var(--warn-bg);
