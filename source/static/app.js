@@ -268,6 +268,145 @@ function renderHead() {
   bindSortHeaders();
 }
 
+function fmtBytes(n) {
+  n = +n || 0;
+  if (n >= 1073741824) return (n / 1073741824).toFixed(1) + " GB";
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+  if (n >= 1024) return Math.round(n / 1024) + " KB";
+  return n + " B";
+}
+function showStep(n) {
+  document.body.dataset.step = String(n);
+  for (const [i, id] of [
+    [1, "stepBtn1"],
+    [2, "stepBtn2"],
+    [3, "stepBtn3"],
+  ]) {
+    const b = $(id);
+    const on = i === n;
+    b.classList.toggle("active", on);
+    if (on) b.setAttribute("aria-current", "step");
+    else b.removeAttribute("aria-current");
+  }
+  $("settingsBtn").setAttribute("aria-expanded", String(n === 1));
+  if (n === 3) renderReport();
+  syncUrl();
+}
+function refreshStepper(s) {
+  const counts = (s && s.counts) || {};
+  const configured = !!(
+    config.api_key ||
+    config.spotify_client_id ||
+    config.env_secrets?.api_key ||
+    config.env_secrets?.spotify_client_id
+  );
+  const anyScanned = Object.values(counts).some((v) => v > 0);
+  const sc = $("stepCheck1");
+  if (sc) sc.textContent = configured || anyScanned ? "✓" : "1";
+  const badge = $("reviewBadge");
+  if (badge && s?.review_counts) {
+    const review = s.review_counts[libraryKind] || 0;
+    badge.hidden = !review;
+    badge.textContent = review.toLocaleString();
+  }
+  const sb = $("subsToggleBtn");
+  if (sb) {
+    const on = !!config.subscriptions_only;
+    sb.textContent = on ? "My Services" : "All Services";
+    sb.setAttribute("aria-pressed", String(on));
+    sb.classList.toggle("active", on);
+  }
+}
+function renderSubsList() {
+  const el = $("subsList");
+  if (!el) return;
+  const defaults = [
+    "Netflix",
+    "Prime Video",
+    "Disney+",
+    "Max",
+    "Paramount+",
+    "Apple TV+",
+    "BBC iPlayer",
+    "Spotify",
+    "YouTube Music",
+    "Deezer",
+    "Apple Music",
+  ];
+  const svc = [...new Set([...(knownServices || []), ...defaults])].sort();
+  const mine = config.my_subscriptions || [];
+  el.innerHTML =
+    svc
+      .map(
+        (s) =>
+          `<label class="check"><input type="checkbox" data-sub="${esc(s)}" ${mine.includes(s) ? "checked" : ""}> ${esc(s)}</label>`,
+      )
+      .join("") || '<p class="muted">Run a scan to populate services.</p>';
+  el.querySelectorAll("[data-sub]").forEach((c) => {
+    c.onchange = () => {
+      config.my_subscriptions = [
+        ...el.querySelectorAll("[data-sub]:checked"),
+      ].map((x) => x.dataset.sub);
+      saveConfig();
+      refreshStepper(lastState);
+    };
+  });
+}
+async function renderReport() {
+  const el = $("reportContent");
+  if (!el) return;
+  el.innerHTML = '<p class="muted">Loading report…</p>';
+  try {
+    const d = await api("/api/report?library=" + libraryKind);
+    const bucketLabel = {
+      safe_to_delete: "Safe to Delete",
+      rent_or_buy: "Rent or Buy Only",
+      keep_local: "Keep Local",
+      needs_review: "Needs Review",
+      error: "Errors",
+    };
+    el.innerHTML = `<div class="report-banner"><div><h2>Availability Report</h2>
+      <p><b>${d.total} titles</b> scanned in ${esc(d.region)} region · <b>${fmtBytes(d.reclaimable_bytes)}</b> safe to free up</p>
+      <p class="muted">Last updated ${esc(d.last_updated || "—")}</p></div>
+      <div style="display:flex;gap:8px"><button class="btn sm" id="reportCsvBtn">Export CSV</button><button class="btn sm" id="reportPdfBtn">Export PDF</button></div></div>
+      ${Object.entries(d.buckets)
+        .map(
+          ([b, v]) =>
+            `<div class="stat" style="margin-bottom:8px"><b>${bucketLabel[b] || b}</b> — ${v.count} items · ${fmtBytes(v.bytes)}</div>`,
+        )
+        .join("")}`;
+    $("reportCsvBtn").onclick = () => {
+      location.href = "/api/export?fmt=csv&library=" + libraryKind;
+    };
+    $("reportPdfBtn").onclick = () => {
+      location.href = "/api/report/pdf?library=" + libraryKind;
+    };
+  } catch (e) {
+    el.innerHTML = `<p class="muted">Could not load report: ${esc(e.message)}</p>`;
+  }
+}
+function updateScanPanel(s) {
+  const stats = (s.kind_stats || {})[libraryKind] || {};
+  const stageNum = { collect: 1, prepare: 2, process: 3 }[s.stage || ""] || 0;
+  for (let i = 1; i <= 3; i++) {
+    const li = $("scanStage" + i);
+    if (!li) continue;
+    li.classList.toggle("active", !!s.scanning && stageNum === i);
+    li.classList.toggle("done", !s.scanning && stageNum > 0 && i <= stageNum);
+  }
+  const set = (id, v) => {
+    const el = $(id);
+    if (el) el.textContent = v;
+  };
+  set("scanFound", s.scanning ? s.total || 0 : stats.total || 0);
+  set("scanMatched", stats.matched || 0);
+  set("scanReview", stats.review || 0);
+  set("scanErrors", stats.errors || 0);
+  const btn = $("continueReviewBtn");
+  if (btn)
+    btn.style.display =
+      !s.scanning && (stats.total || 0) > 0 ? "block" : "none";
+}
 function applyLibraryKind(reload = true) {
   const k = libraryKind;
   $("musicCard").style.display = k === "music" ? "block" : "none";
@@ -432,6 +571,10 @@ async function loadConfig() {
     : "Dark";
   applyTheme();
   $("shortCircuitIsrc").checked = config.short_circuit_isrc !== false;
+  const regionTop = $("regionTop");
+  if (regionTop) regionTop.value = config.region || "GB";
+  renderSubsList();
+  refreshStepper(null);
   const envFlags = config.env_secrets || {};
   for (const [id, flag] of Object.entries({
     apiKey: "api_key",
@@ -496,6 +639,8 @@ function collectConfig() {
     service_prices: collectPrices(),
     must_keep_services: mustKeep(),
     theme: themeMode,
+    my_subscriptions: config.my_subscriptions || [],
+    subscriptions_only: !!config.subscriptions_only,
     short_circuit_isrc: $("shortCircuitIsrc").checked,
     schedule_enabled: $("scheduleEnabled").checked,
     schedule_time: $("scheduleTime").value || "03:00",
@@ -608,6 +753,8 @@ function syncUrl() {
       p.set("size", ps);
       if (page > 0) p.set("page", String(page));
     }
+    const step = document.body.dataset.step;
+    if (step && step !== "2") p.set("step", step);
     const qs = p.toString();
     history.replaceState(null, "", location.pathname + (qs ? "?" + qs : ""));
   } catch (_) {}
@@ -1077,6 +1224,8 @@ function applyState(s) {
     if ([...$("serviceFilter").options].some((o) => o.value === cur))
       $("serviceFilter").value = cur;
   }
+  refreshStepper(s);
+  updateScanPanel(s);
 }
 function showLogin() {
   showModal(
@@ -1345,11 +1494,31 @@ $("themeBtn").onclick = async () => {
   toast("Theme: " + themeMode);
 };
 $("settingsBtn").onclick = () => {
-  const on = document.querySelector(".app").classList.toggle("settings-mode");
-  if (on) $("sidebar").classList.remove("collapsed");
-  $("settingsBtn").setAttribute("aria-expanded", String(on));
-  $("settingsBtn").textContent = on ? "← Results" : "⚙ Settings";
+  showStep(document.body.dataset.step === "1" ? 2 : 1);
 };
+$("stepBtn1").onclick = () => showStep(1);
+$("stepBtn2").onclick = () => showStep(2);
+$("stepBtn3").onclick = () => showStep(3);
+$("continueReviewBtn").onclick = () => showStep(2);
+$("subsToggleBtn").onclick = async () => {
+  config.subscriptions_only = !config.subscriptions_only;
+  await saveConfig();
+  refreshStepper(lastState);
+  loadResults();
+  toast(
+    config.subscriptions_only
+      ? "My Services: only your subscriptions count as streaming"
+      : "All Services: any regional availability counts",
+  );
+};
+$("regionTop").onchange = () => {
+  $("region").value = $("regionTop").value;
+  saveConfig();
+  loadResults();
+};
+$("region").addEventListener("change", () => {
+  $("regionTop").value = $("region").value;
+});
 $("wizardBtn").onclick = openWizard;
 $("browseBtn").onclick = () => browse();
 $("serverBtn").onclick = showServer;
@@ -1564,6 +1733,14 @@ $("libraryKind").addEventListener("change", async () => {
   connectEvents();
   const s = await api("/api/status");
   applyState(s);
+  const urlStep = parseInt(urlp.get("step") || "0") || 0;
+  if (urlStep >= 1 && urlStep <= 3) showStep(urlStep);
+  else
+    showStep(
+      Object.values(s.counts || {}).some((v) => v > 0) || config.api_key || config.spotify_client_id
+        ? 2
+        : 1,
+    );
   if (
     urlp.get("service") &&
     [...$("serviceFilter").options].some((o) => o.value === urlp.get("service"))

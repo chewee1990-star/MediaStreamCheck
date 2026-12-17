@@ -11,7 +11,7 @@
     <title>StreamCheck — Web</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}" />
   </head>
-  <body>
+  <body data-step="2">
     <a class="skip" href="#resultsView">Skip to results</a>
     <div class="app">
       <header class="appbar">
@@ -22,19 +22,62 @@
             <small>local media · streaming availability</small>
           </div>
         </div>
+        <select id="libraryKind">
+                  <option value="video">Films &amp; TV</option>
+                  <option value="music">Music</option>
+                  <option value="audiobook">Audiobooks</option>
+                  <option value="comic">Comics</option>
+                </select>
+        <nav class="stepper" aria-label="Workflow steps">
+          <button class="step" id="stepBtn1" type="button">
+            <span class="step-check" id="stepCheck1">1</span> <span class="step-label">Sources &amp; Scan</span>
+          </button>
+          <span class="step-line" aria-hidden="true"></span>
+          <button class="step" id="stepBtn2" type="button">
+            <span class="step-check">2</span> <span class="step-label">Review Matches</span>
+            <span class="badge" id="reviewBadge" hidden>0</span>
+          </button>
+          <span class="step-line" aria-hidden="true"></span>
+          <button class="step" id="stepBtn3" type="button">
+            <span class="step-check">3</span> <span class="step-label">Availability Report</span>
+          </button>
+        </nav>
         <div class="search">
           <span class="muted" aria-hidden="true">⌕</span
           ><label for="search" class="skip">Search</label
           ><input
             id="search"
             type="search"
-            placeholder="Search titles, files, providers…"
+            placeholder="Search titles, files, providers… (Ctrl+K)"
             aria-label="Search titles, files and providers"
           />
         </div>
         <div class="actions">
-          <button class="btn sm" id="settingsBtn" aria-expanded="false">
-            ⚙ Settings
+          <button
+            class="btn sm"
+            id="subsToggleBtn"
+            aria-pressed="false"
+            title="Only count services you subscribe to"
+          >
+            All Services
+          </button>
+          <select id="regionTop" class="chipbtn" aria-label="Region">
+            <option value="GB">GB (UK)</option>
+            <option value="US">US</option>
+            <option value="CA">CA</option>
+            <option value="AU">AU</option>
+            <option value="IE">IE</option>
+            <option value="DE">DE</option>
+            <option value="FR">FR</option>
+          </select>
+          <button
+            class="btn sm"
+            id="settingsBtn"
+            aria-expanded="false"
+            aria-label="Settings"
+            title="Settings"
+          >
+            ⚙
           </button>
           <button
             class="btn sm ghost"
@@ -55,15 +98,7 @@
           <div id="sidebarCards">
             <div class="card">
               <h2>Source</h2>
-              <div class="row">
-                <label>Library</label
-                ><select id="libraryKind">
-                  <option value="video">Films &amp; TV</option>
-                  <option value="music">Music</option>
-                  <option value="audiobook">Audiobooks</option>
-                  <option value="comic">Comics</option>
-                </select>
-              </div>
+              
               <div class="row">
                 <label>Source</label
                 ><select id="source">
@@ -221,6 +256,16 @@
                 where available.
               </p>
             </div>
+            <div class="card" id="subsCard">
+              <h2>My Subscriptions</h2>
+              <p class="muted" style="font-size: 11px">
+                Platforms you pay for. With “My Services” on in the top bar,
+                only these count towards Safe to Delete.
+              </p>
+              <div id="subsList">
+                <p class="muted">Run a scan to populate services.</p>
+              </div>
+            </div>
             <div class="card" id="tmdbCard">
               <h2>TMDb &amp; matching</h2>
               <div class="row">
@@ -360,9 +405,30 @@
               </div>
               <div id="priceRows"></div>
             </div>
-          </div>
+          <div class="card" id="scanPanelCard">
+              <h2>Scan progress</h2>
+              <ol class="scan-stages">
+                <li id="scanStage1">1. Scanning files</li>
+                <li id="scanStage2">2. Grouping &amp; fingerprinting</li>
+                <li id="scanStage3">3. Checking streaming availability</li>
+              </ol>
+              <div class="scan-counters">
+                <span>Found <b id="scanFound">0</b></span>
+                <span>Matched <b id="scanMatched">0</b></span>
+                <span>Needs review <b id="scanReview">0</b></span>
+                <span>Errors <b id="scanErrors">0</b></span>
+              </div>
+              <button
+                class="btn primary sm"
+                id="continueReviewBtn"
+                style="display: none; width: 100%"
+              >
+                Continue to Review Matches →
+              </button>
+            </div>
+            </div>
         </aside>
-        <main class="main">
+        <section id="workspaceView"><main class="main">
           <div class="toolbar">
             <select
               id="typeFilter"
@@ -456,7 +522,7 @@
             </div>
           </div>
           <div class="results grid" id="gridView" style="display: none"></div>
-        </main>
+        </main></section><section id="reportView" hidden><div id="reportContent" class="report-wrap"><p class="muted">Loading report…</p></div></section>
       </div>
       <footer class="statusbar">
         <span id="status" role="status" aria-live="polite">Ready</span

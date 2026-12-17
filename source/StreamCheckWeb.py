@@ -369,7 +369,7 @@ STATE = {
     "scanning": False, "paused": False, "current": 0, "total": 0,
     "filename": "", "message": "Ready", "started": None, "finished": None,
     "results": 0, "services": [], "errors": [], "source": "Folder",
-    "library_kind": "video",
+    "library_kind": "video", "stage": "",
     "counts": {"video": 0, "music": 0, "audiobook": 0, "comic": 0},
 }
 
@@ -439,10 +439,38 @@ def set_rows_for_kind(kind, rows):
         })
 
 
+_EXTRAS_CACHE = {"at": 0.0, "data": {}}
+
+
+def _status_extras():
+    # Recomputed at most every 2 seconds: progress events fire per file.
+    now = time.time()
+    if _EXTRAS_CACHE["data"] and now - _EXTRAS_CACHE["at"] < 2:
+        return _EXTRAS_CACHE["data"]
+    data = {
+        "review_counts": {
+            kind: sum(1 for r in rows_for_kind(kind) if r.get("needs_review"))
+            for kind in LIBRARY_KINDS
+        },
+        "kind_stats": {
+            kind: {
+                "total": len(rows_for_kind(kind)),
+                "matched": sum(1 for r in rows_for_kind(kind) if r.get("on_streaming")),
+                "review": sum(1 for r in rows_for_kind(kind) if r.get("needs_review")),
+                "errors": sum(1 for r in rows_for_kind(kind) if _row_is_error(r)),
+            }
+            for kind in LIBRARY_KINDS
+        },
+    }
+    _EXTRAS_CACHE.update(at=now, data=data)
+    return data
+
+
 def publish_state(event="state"):
     with STATE_LOCK:
         payload = dict(STATE)
         payload["errors"] = list(STATE["errors"][-40:])
+    payload.update(_status_extras())
     HUB.publish(payload, event)
 
 
@@ -2697,8 +2725,14 @@ def scan_pipeline(adapter, cfg):
             publish_state()
             return
 
+        with STATE_LOCK:
+            STATE["stage"] = "collect"
         files = adapter.collect(cfg)
+        with STATE_LOCK:
+            STATE["stage"] = "prepare"
         units = adapter.prepare(files, cfg)
+        with STATE_LOCK:
+            STATE["stage"] = "process"
         with STATE_LOCK:
             STATE.update(total=len(units), message=f"Processing {len(units)} file(s)")
         publish_state()
@@ -3416,6 +3450,7 @@ def status():
         payload["errors"] = list(STATE["errors"][-40:])
     payload["services"] = all_services(rows_for_kind(payload.get("library_kind", "video")))
     payload["next_schedule"] = next_schedule(apply_env_secrets(load_config()))
+    payload.update(_status_extras())
     return jsonify(payload)
 
 
