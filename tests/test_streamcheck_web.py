@@ -1468,6 +1468,98 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("pendingUrlService", js)
         self.assertIn("providerGroup", js)
 
+    def test_72_snapshots_changes_and_reconcile(self):
+        # Snapshot pruning keeps newest 2; diff detects provider changes.
+        web.DB.put_snapshot("music", {"taken_at": "2026-01-01T00:00:00",
+                                      "count": 1, "bytes": 1,
+                                      "files": {r"C:\m\a.mp3": {"providers": ["Spotify"], "decision": "keep_local", "size": 1}}})
+        web.DB.put_snapshot("music", {"taken_at": "2026-01-02T00:00:00",
+                                      "count": 1, "bytes": 1,
+                                      "files": {r"C:\m\a.mp3": {"providers": ["Deezer"], "decision": "safe_to_delete", "size": 1}}})
+        snaps = web.DB.load_snapshots("music")
+        self.assertEqual(len(snaps), 2)
+        prev = web._previous_snapshot_files("music")
+        row = {"filepath": r"C:\m\a.mp3", "streaming_names": ["Deezer"],
+               "decision": "safe_to_delete", "file_size": 1}
+        # Previous snapshot has Spotify, current row Deezer -> changed.
+        self.assertTrue(web._row_availability_changed(row, "music", prev))
+        row2 = dict(row, streaming_names=["Spotify"], decision="keep_local")
+        self.assertFalse(web._row_availability_changed(row2, "music", prev))
+        # Moved-file reconciliation carries the cache entry to the new path.
+        old_path = os.path.join(BASE, "oldname.mp3")
+        new_path = os.path.join(BASE, "sub", "oldname.mp3")
+        os.makedirs(os.path.dirname(new_path), exist_ok=True)
+        with open(new_path, "wb") as fh:
+            fh.write(b"12345")
+        old_cache = dict(web.MUSIC_CACHE)
+        try:
+            web.MUSIC_CACHE.clear()
+            web.MUSIC_CACHE[old_path] = {"row": {"filepath": old_path,
+                                                 "title": "Moved",
+                                                 "file_size": 5}}
+            web.DB.put_item("music", old_path, web.MUSIC_CACHE[old_path])
+            web._reconcile_moved_files("music", [new_path])
+            self.assertIn(new_path, web.MUSIC_CACHE)
+            self.assertNotIn(old_path, web.MUSIC_CACHE)
+            self.assertEqual(web.MUSIC_CACHE[new_path]["row"]["filepath"], new_path)
+        finally:
+            web.MUSIC_CACHE.clear()
+            web.MUSIC_CACHE.update(old_cache)
+
+    def test_73_wanted_and_jobs(self):
+        r = self.client.post("/api/wanted", json={
+            "title": "Wanted Film", "kind": "video", "year": "2024"})
+        self.assertTrue(r.get_json()["ok"])
+        wid = r.get_json()["id"]
+        items = self.client.get("/api/wanted?library=video").get_json()["items"]
+        self.assertTrue(any(i["id"] == wid for i in items))
+        r = self.client.delete(f"/api/wanted/{wid}")
+        self.assertTrue(r.get_json()["ok"])
+        items = self.client.get("/api/wanted?library=video").get_json()["items"]
+        self.assertFalse(any(i["id"] == wid for i in items))
+        # Job lifecycle: verify on an empty kind completes quickly.
+        old_rows = web.MUSIC_ROWS
+        target = os.path.join(BASE, "verify_me.mp3")
+        with open(target, "wb") as fh:
+            fh.write(b"not audio")
+        web.MUSIC_ROWS = [{"filepath": target, "title": "V", "matched": "V",
+                           "type": "Music", "file_size": 9, "codec": "MP3"}]
+        try:
+            r = self.client.post("/api/jobs", json={
+                "type": "verify", "library": "music", "paths": [target]})
+            self.assertTrue(r.get_json()["ok"])
+            job_id = r.get_json()["job"]["id"]
+            import time as _time
+            for _ in range(100):
+                job = self.client.get(f"/api/jobs/{job_id}").get_json()["job"]
+                if job["status"] != "running":
+                    break
+                _time.sleep(0.1)
+            self.assertEqual(job["status"], "done")
+            self.assertEqual(web.MUSIC_ROWS[0].get("integrity_status"), "corrupt")
+        finally:
+            web.MUSIC_ROWS = old_rows
+
+    def test_74_multi_root_and_upgrades(self):
+        root_a = os.path.join(BASE, "rootA")
+        root_b = os.path.join(BASE, "rootB")
+        for root, name in ((root_a, "One.mp3"), (root_b, "Two.mp3")):
+            os.makedirs(root, exist_ok=True)
+            with open(os.path.join(root, name), "wb") as fh:
+                fh.write(b"x")
+        files = web.collect_library_files(
+            {"folders": [root_a, root_b], "exclude_keywords": ""}, "music")
+        self.assertEqual(len(files), 2)
+        # Settings normalizes ";"-joined legacy folder into folders list.
+        s = web.Settings.from_dict({"folder": root_a + ";" + root_b})
+        self.assertEqual(s.folders, [root_a, root_b])
+        # Upgrade gate flags below-bar music bitrates only.
+        cfg = {"upgrade_min_bitrate_kbps": 256}
+        low = {"bitrate": 128000, "file_size": 1, "filepath": r"C:\m\a.mp3"}
+        high = {"bitrate": 320000, "file_size": 1, "filepath": r"C:\m\b.mp3"}
+        self.assertTrue(web._is_upgrade_candidate(low, "music", cfg))
+        self.assertFalse(web._is_upgrade_candidate(high, "music", cfg))
+
     def test_71_streaming_service_filter_and_manual_search(self):
         self.assertEqual(
             web.provider_group("Amazon Prime Video Free with Ads"), "Prime Video")

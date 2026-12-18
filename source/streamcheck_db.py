@@ -15,7 +15,7 @@ import threading
 import time
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class Storage:
@@ -68,6 +68,23 @@ class Storage:
                     kind TEXT NOT NULL,
                     detail TEXT NOT NULL,
                     created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    taken_at TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS wanted (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    year TEXT,
+                    artist TEXT,
+                    providers TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at REAL NOT NULL,
+                    last_checked_at REAL
                 );
                 """
             )
@@ -318,6 +335,77 @@ class Storage:
             self.conn.execute(
                 "UPDATE actions SET detail=? WHERE id=?",
                 (json.dumps(detail, ensure_ascii=False), action_id))
+            self.conn.commit()
+
+    # -- scan snapshots (availability history, keep newest 2 per kind) -----
+    def put_snapshot(self, kind, payload):
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO snapshots(kind, taken_at, payload) VALUES (?,?,?)",
+                (kind, str(payload.get("taken_at") or ""), json.dumps(payload, ensure_ascii=False)))
+            self.conn.execute(
+                "DELETE FROM snapshots WHERE kind=? AND id NOT IN "
+                "(SELECT id FROM snapshots WHERE kind=? ORDER BY id DESC LIMIT 2)",
+                (kind, kind))
+            self.conn.commit()
+
+    def load_snapshots(self, kind):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT taken_at, payload FROM snapshots WHERE kind=? ORDER BY id DESC",
+                (kind,)).fetchall()
+        out = []
+        for taken_at, payload in rows:
+            try:
+                data = json.loads(payload)
+            except ValueError:
+                continue
+            data.setdefault("taken_at", taken_at)
+            out.append(data)
+        return out
+
+    # -- wanted list ---------------------------------------------------------
+    def add_wanted(self, kind, title, year="", artist=""):
+        with self.lock:
+            cur = self.conn.execute(
+                "INSERT INTO wanted(kind, title, year, artist, status, created_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (kind, str(title), str(year or ""), str(artist or ""), "pending", time.time()))
+            self.conn.commit()
+            return cur.lastrowid
+
+    def list_wanted(self, kind=None):
+        with self.lock:
+            if kind:
+                rows = self.conn.execute(
+                    "SELECT id, kind, title, year, artist, providers, status, "
+                    "created_at, last_checked_at FROM wanted WHERE kind=? ORDER BY id",
+                    (kind,)).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT id, kind, title, year, artist, providers, status, "
+                    "created_at, last_checked_at FROM wanted ORDER BY id").fetchall()
+        out = []
+        for r in rows:
+            try:
+                providers = json.loads(r[5]) if r[5] else []
+            except ValueError:
+                providers = []
+            out.append({"id": r[0], "kind": r[1], "title": r[2], "year": r[3] or "",
+                        "artist": r[4] or "", "providers": providers,
+                        "status": r[6], "created_at": r[7], "last_checked_at": r[8]})
+        return out
+
+    def update_wanted_check(self, wanted_id, providers, status):
+        with self.lock:
+            self.conn.execute(
+                "UPDATE wanted SET providers=?, status=?, last_checked_at=? WHERE id=?",
+                (json.dumps(list(providers), ensure_ascii=False), status, time.time(), wanted_id))
+            self.conn.commit()
+
+    def delete_wanted(self, wanted_id):
+        with self.lock:
+            self.conn.execute("DELETE FROM wanted WHERE id=?", (wanted_id,))
             self.conn.commit()
 
     def close(self):

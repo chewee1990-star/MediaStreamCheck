@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "3.4.0"
+APP_VERSION = "4.0.0"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -216,6 +216,11 @@ class Settings:
 
     api_key: str = field(default="", repr=False)
     folder: str = ""
+    folders: list = field(default_factory=list)
+    upgrade_min_resolution: str = ""
+    upgrade_min_bitrate_kbps: int = 0
+    smart_collections: list = field(default_factory=list)
+    webhook_url: str = ""
     region: str = "GB"
     source: str = "Folder"
     workers: int = 4
@@ -270,6 +275,21 @@ class Settings:
                 return default
 
         self.workers = clamp(self.workers, 4, 1, 16)
+        # Multi-root folders: accept "a;b" in the legacy single field too.
+        if not self.folders and self.folder and ";" in str(self.folder):
+            self.folders = [p.strip() for p in str(self.folder).split(";") if p.strip()]
+            if self.folders:
+                self.folder = self.folders[0]
+        self.folders = [str(p).strip() for p in (self.folders or []) if str(p).strip()]
+        if self.upgrade_min_resolution not in ("", "720p", "1080p", "4K", "2160p"):
+            self.upgrade_min_resolution = ""
+        self.upgrade_min_bitrate_kbps = clamp(
+            self.upgrade_min_bitrate_kbps, 0, 0, 2000)
+        self.smart_collections = [
+            c for c in (self.smart_collections or [])
+            if isinstance(c, dict) and str(c.get("name") or "").strip()
+        ][:50]
+        self.webhook_url = str(self.webhook_url or "").strip()
         # Legacy default migration: configs saved at the old 60/min default
         # move to 240/min (TMDb's comfortable allowance) unless changed.
         if self.requests_per_minute == 60:
@@ -2453,18 +2473,18 @@ def collect_library_files(cfg, kind):
     if kind == "comic" and source in ("Plex", "Jellyfin"):
         raise ValueError("Comic libraries use the Folder source.")
     extensions = COMIC_EXTENSIONS if kind == "comic" else AUDIO_EXTENSIONS
-    folder = cfg.get("folder", "")
     files = []
-    for root, _dirs, names in os.walk(folder):
-        for name in names:
-            path = os.path.join(root, name)
-            if os.path.splitext(name)[1].lower() in extensions:
-                folded = path.lower()
-                if not any(word in folded for word in keywords):
-                    files.append(path)
-                    if len(files) % 200 == 0:
-                        _collect_progress(len(files), root)
-    return sorted(files)
+    for folder in _library_roots(cfg):
+        for root, _dirs, names in os.walk(folder):
+            for name in names:
+                path = os.path.join(root, name)
+                if os.path.splitext(name)[1].lower() in extensions:
+                    folded = path.lower()
+                    if not any(word in folded for word in keywords):
+                        files.append(path)
+                        if len(files) % 200 == 0:
+                            _collect_progress(len(files), root)
+    return sorted(set(files))
 
 
 @dataclass
@@ -2769,6 +2789,7 @@ def scan_pipeline(adapter, cfg):
             STATE["message"] = "Collecting files…"
         publish_state()
         files = adapter.collect(cfg)
+        _reconcile_moved_files(kind, files)
         with STATE_LOCK:
             STATE["stage"] = "prepare"
             STATE.update(
@@ -2823,6 +2844,11 @@ def scan_pipeline(adapter, cfg):
             adapter.mark_duplicates(rows)
             adapter.store(rows)
             adapter.save_cache()
+            _take_snapshot(kind, rows, cfg)
+            _fire_webhooks("scan_done", {"kind": kind, "count": len(rows)})
+            if DB.list_wanted(kind):
+                threading.Thread(target=_check_wanted_items,
+                                 args=(kind, cfg), daemon=True).start()
             with STATE_LOCK:
                 STATE["message"] = (
                     f"Done — {len(rows)} title(s)" if kind == "video"
@@ -2869,18 +2895,18 @@ def collect_files(cfg):
         return engine.collect_plex_files(keywords)
     if source == "Jellyfin":
         return engine.collect_jellyfin_files(keywords)
-    folder = cfg.get("folder", "")
     files = []
-    for root, _dirs, names in os.walk(folder):
-        for name in names:
-            path = os.path.join(root, name)
-            if os.path.splitext(name)[1].lower() in core.VIDEO_EXTENSIONS:
-                folded = path.lower()
-                if not any(word in folded for word in keywords):
-                    files.append(path)
-                    if len(files) % 200 == 0:
-                        _collect_progress(len(files), root)
-    return sorted(files)
+    for folder in _library_roots(cfg):
+        for root, _dirs, names in os.walk(folder):
+            for name in names:
+                path = os.path.join(root, name)
+                if os.path.splitext(name)[1].lower() in core.VIDEO_EXTENSIONS:
+                    folded = path.lower()
+                    if not any(word in folded for word in keywords):
+                        files.append(path)
+                        if len(files) % 200 == 0:
+                            _collect_progress(len(files), root)
+    return sorted(set(files))
 
 
 def scan_worker(cfg):
@@ -3009,12 +3035,160 @@ def _row_is_error(row):
         ("Error", "TMDb error", "Network error"))
 
 
+def _library_roots(cfg):
+    roots = [str(p).strip() for p in (cfg.get("folders") or []) if str(p).strip()]
+    if not roots and cfg.get("folder"):
+        roots = [p.strip() for p in str(cfg["folder"]).split(";") if p.strip()]
+    return roots
+
+
+def _reconcile_moved_files(kind, collected):
+    """Carry cache entries + decisions to a new path when a file moved
+    (same basename + size, old path gone). Prevents duplicate churn."""
+    try:
+        cache = cache_for_kind(kind)
+        collected_set = {os.path.normpath(p) for p in collected}
+        index = {}
+        for old_path, entry in list(cache.items()):
+            old_row = entry.get("row") if isinstance(entry, dict) else None
+            if not isinstance(old_row, dict):
+                continue
+            size = int(old_row.get("file_size") or 0)
+            if size > 0:
+                key = (os.path.basename(old_path).lower(), size)
+                index.setdefault(key, []).append(old_path)
+        for path in collected:
+            if path in cache:
+                continue
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            key = (os.path.basename(path).lower(), size)
+            candidates = [p for p in index.get(key, [])
+                          if os.path.normpath(p) not in collected_set and p != path]
+            if len(candidates) != 1:
+                continue
+            old_path = candidates[0]
+            entry = cache.pop(old_path)
+            old_row = dict(entry.get("row") or {})
+            new_row = dict(old_row)
+            new_row["filepath"] = path
+            entry = dict(entry)
+            entry["row"] = new_row
+            cache[path] = entry
+            DB.put_item(kind, path, entry)
+            DB.delete_item(kind, old_path)
+            decision = DB.get_decision(kind, decision_key(old_row))
+            if decision:
+                DB.put_decision(kind, decision_key(new_row), decision)
+                DB.delete_decision(kind, decision_key(old_row))
+    except Exception as exc:
+        add_error(f"Moved-file reconciliation failed: {exc}")
+
+
+def _take_snapshot(kind, rows, cfg):
+    try:
+        enriched = enrich_rows(list(rows), kind, cfg)
+        data = {}
+        total = 0
+        for r in enriched:
+            path = r.get("filepath")
+            if not path:
+                continue
+            size = int(r.get("file_size") or 0)
+            total += size
+            data[path] = {
+                "providers": sorted({provider_group(n) for n in _row_streaming_names(r)}),
+                "decision": r.get("decision"),
+                "size": size,
+            }
+        DB.put_snapshot(kind, {
+            "taken_at": datetime.now().isoformat(timespec="seconds"),
+            "count": len(data), "bytes": total, "files": data})
+    except Exception as exc:
+        add_error(f"Availability snapshot failed: {exc}")
+
+
+def _resolution_rank(value):
+    text = str(value or "").lower()
+    if "2160" in text or "4k" in text:
+        return 6
+    if "1440" in text:
+        return 5
+    if "1080" in text:
+        return 4
+    if "720" in text:
+        return 3
+    if "576" in text:
+        return 2
+    if "480" in text:
+        return 1
+    return 0
+
+
+def _is_upgrade_candidate(row, kind, cfg):
+    gate_res = str((cfg or {}).get("upgrade_min_resolution") or "")
+    gate_br = int((cfg or {}).get("upgrade_min_bitrate_kbps") or 0)
+    if kind == "video" and gate_res:
+        rank = _resolution_rank(row.get("resolution") or row.get("probed_resolution"))
+        return 0 < rank < _resolution_rank(gate_res)
+    if kind in ("music", "audiobook") and gate_br:
+        bps = _row_bitrate_bps(row)
+        return 0 < bps < gate_br * 1000
+    return False
+
+
+def _watch_reference(row):
+    for key in ("last_watched", "first_seen"):
+        text = str(row.get(key) or "")[:10]
+        try:
+            return datetime.fromisoformat(text)
+        except ValueError:
+            continue
+    return None
+
+
+def _is_unwatched(row):
+    return not row.get("watched") and not int(row.get("play_count") or 0)
+
+
+def _is_stale_unwatched(row):
+    if not _is_unwatched(row):
+        return False
+    ref = _watch_reference(row)
+    return ref is not None and (datetime.now() - ref).days > 3 * 365
+
+
+def _previous_snapshot_files(kind):
+    snaps = DB.load_snapshots(kind)
+    if len(snaps) < 2:
+        return None
+    return snaps[1].get("files") or {}
+
+
+def _row_availability_changed(row, kind, previous_files):
+    current = previous_files.get(row.get("filepath") or "")
+    if current is None:
+        return True
+    providers = sorted({provider_group(n) for n in _row_streaming_names(row)})
+    return providers != (current.get("providers") or []) or \
+        row.get("decision") != current.get("decision")
+
+
 def _quality_warning(row):
     haystack = f"{row.get('filepath','')} {row.get('title','')} {row.get('matched','')}".lower()
     if any(word in haystack for word in (
             "extended", "directors cut", "director's cut", "remastered",
             "unrated", "special edition")):
         return "Special edition locally — the streaming version may differ"
+    probed = float(row.get("probed_duration_sec") or 0)
+    theatrical = float(row.get("runtime") or 0) * 60
+    if probed > 0 and theatrical > 0:
+        diff = abs(probed - theatrical)
+        if diff > 180 and diff / theatrical > 0.08:
+            return (f"Local runtime differs from the streaming cut by ~"
+                    f"{round(diff / 60)} min — may be a different edition")
     if str(row.get("audio_format") or "").upper() == "FLAC":
         return "Lossless FLAC locally — streaming audio may be lossy"
     if str(row.get("resolution") or "") == "4K":
@@ -3181,6 +3355,20 @@ def filtered_rows(kind=None):
         rows = [r for r in rows if r.get("decision") == "needs_review"]
     elif queue == "errors":
         rows = [r for r in rows if r.get("decision") == "error"]
+    elif queue == "changes":
+        previous = _previous_snapshot_files(lib_kind)
+        rows = ([] if previous is None else
+                [r for r in rows if _row_availability_changed(r, lib_kind, previous)])
+    elif queue == "upgrades":
+        gate_cfg = apply_env_secrets(load_config())
+        rows = [r for r in rows if _is_upgrade_candidate(r, lib_kind, gate_cfg)]
+    elif queue == "orphans":
+        rows = [r for r in rows
+                if r.get("filepath") and not os.path.exists(r["filepath"])]
+    elif queue == "unwatched":
+        rows = [r for r in rows if _is_unwatched(r)]
+    elif queue == "stale_unwatched":
+        rows = [r for r in rows if _is_stale_unwatched(r)]
     elif queue in DECISION_BUCKETS:
         rows = [r for r in rows if r.get("decision") == queue]
     sort_key = q.get("sort") or ""
@@ -4814,6 +5002,10 @@ def row_analysis_values(row, kind):
         "audio_language": [_clean_lang(x) for x in dict.fromkeys(row.get("audio_languages") or [])] or ["Unknown"],
         "subtitle_language": [_clean_lang(x) for x in dict.fromkeys(row.get("subtitle_languages") or [])] or ["Unknown"],
         "type": [str(row.get("type") or kind.title())],
+        "edition": ["Different cut?" if "differs from the streaming cut" in _quality_warning(row)
+                    else "Special edition" if _quality_warning(row).startswith("Special")
+                    else "Standard"],
+        "integrity": [str(row.get("integrity_status") or "Unchecked").title()],
     }
 
 
@@ -4821,7 +5013,7 @@ ANALYSIS_DIMENSIONS = [
     "container", "video_codec", "codec", "audio_codec", "resolution",
     "file_size_group", "duration_group", "bitrate_group",
     "quality_grade", "quality_score", "audio_language",
-    "subtitle_language", "type",
+    "subtitle_language", "type", "edition", "integrity",
 ]
 
 
@@ -4870,6 +5062,13 @@ def availability_report():
             or ((core.POSTER_BASE_URL + r["poster_path"]) if r.get("poster_path") else ""),
             "filepath": r.get("filepath", ""),
         } for r in shelf_rows[:12]]
+    previous = _previous_snapshot_files(kind)
+    changes = (0 if previous is None else
+               sum(1 for r in rows if _row_availability_changed(r, kind, previous)))
+    upgrade_rows = [r for r in rows if _is_upgrade_candidate(r, kind, cfg)]
+    snapshots = DB.load_snapshots(kind)
+    history = [{"taken_at": s.get("taken_at", ""), "count": s.get("count", 0),
+                "bytes": s.get("bytes", 0)} for s in reversed(snapshots)]
     return jsonify({
         "kind": kind, "region": cfg.get("region") or "GB",
         "total": len(rows), "total_bytes": sum(int(r.get("file_size") or 0) for r in rows),
@@ -4877,6 +5076,14 @@ def availability_report():
         "needs_review": buckets["needs_review"]["count"],
         "buckets": buckets, "shelves": shelves,
         "duplicates": sum(1 for r in rows if r.get("duplicate")),
+        "changes": changes,
+        "upgrades": {"count": len(upgrade_rows),
+                     "bytes": sum(int(r.get("file_size") or 0) for r in upgrade_rows)},
+        "orphans": sum(1 for r in rows
+                       if r.get("filepath") and not os.path.exists(r["filepath"])),
+        "unwatched": sum(1 for r in rows if _is_unwatched(r)),
+        "stale_unwatched": sum(1 for r in rows if _is_stale_unwatched(r)),
+        "history": history,
         "last_updated": max([str(r.get("last_seen") or "") for r in rows], default=""),
     })
 
@@ -5017,6 +5224,284 @@ def ffprobe_streams(path):
         "subtitle_languages": _langs(subs),
         "bitrate": _int(fmt.get("bit_rate")),
     }
+
+
+def _apply_probe_info(row, kind, path, info):
+    updates = {k: v for k, v in info.items()
+               if v not in (None, "", []) and v != 0}
+    if not updates:
+        return False
+    row.update(updates)
+    entry = cache_for_kind(kind).get(path)
+    if isinstance(entry, dict):
+        if isinstance(entry.get("row"), dict):
+            entry["row"].update(updates)
+        _db_put(kind, path, entry)
+    return True
+
+
+def _verify_file(path, kind):
+    """(status, detail, probe_info) for one file: ok/missing/empty/corrupt."""
+    if not os.path.exists(path):
+        return "missing", "File not found (moved or deleted)", {}
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return "missing", "File not found (moved or deleted)", {}
+    if size == 0:
+        return "empty", "Zero-byte file", {}
+    if kind == "comic":
+        lower = path.lower()
+        try:
+            if lower.endswith(".pdf"):
+                with open(path, "rb") as fh:
+                    if fh.read(4) != b"%PDF":
+                        return "corrupt", "Not a valid PDF (bad header)", {}
+            elif lower.endswith((".cbz", ".epub")):
+                import zipfile as _zipfile
+                if not _zipfile.is_zipfile(path):
+                    return "corrupt", "Not a valid ZIP-based archive", {}
+        except OSError as exc:
+            return "corrupt", f"Unreadable file: {exc}", {}
+        return "ok", "", {}
+    info = ffprobe_streams(path)
+    if not info:
+        return "corrupt", "ffprobe found no readable streams", {}
+    if kind in ("music", "audiobook") and not info.get("audio_codecs") \
+            and not info.get("probed_duration_sec"):
+        return "corrupt", "No audio stream found", info
+    if kind == "video" and not info.get("video_codec") and not info.get("audio_codecs"):
+        return "corrupt", "No audio or video stream found", info
+    return "ok", "", info
+
+
+# --- Background jobs (probe / verify / wanted-check) -------------------------
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+
+
+def _new_job(job_type, kind, total):
+    job_id = f"{job_type}-{int(time.time() * 1000)}"
+    job = {"id": job_id, "type": job_type, "kind": kind, "status": "running",
+           "progress": 0, "total": total, "message": f"{job_type} running",
+           "result": {}, "started": datetime.now().isoformat(timespec="seconds"),
+           "finished": None, "_cancel": threading.Event()}
+    with JOBS_LOCK:
+        JOBS[job_id] = job
+        # Keep only the most recent 20 jobs in memory.
+        for old_id in list(JOBS)[:-20]:
+            del JOBS[old_id]
+    return job
+
+
+def _job_public(job):
+    return {k: v for k, v in job.items() if not k.startswith("_")}
+
+
+def _fire_webhooks(event, payload):
+    try:
+        url = str(apply_env_secrets(load_config()).get("webhook_url") or "").strip()
+    except Exception:
+        return
+    if not url:
+        return
+
+    def _send():
+        try:
+            requests.post(url, json={"event": event, "app": "StreamCheck",
+                                     "version": APP_VERSION,
+                                     "at": datetime.now().isoformat(timespec="seconds"),
+                                     **payload}, timeout=10)
+        except Exception as exc:
+            add_error(f"Webhook delivery failed: {exc}")
+
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def _check_wanted_items(kind_filter=None, cfg=None):
+    """Check wanted titles against providers; update DB + fire webhooks."""
+    cfg = cfg or apply_env_secrets(load_config())
+    subs = {provider_group(s) for s in (cfg.get("my_subscriptions") or [])}
+    subs_only = bool(cfg.get("subscriptions_only")) and bool(subs)
+    available = 0
+    for item in DB.list_wanted(kind_filter):
+        if item["kind"] == "video":
+            providers = []
+            for media_type in ("movie", "tv"):
+                try:
+                    found = engine.search_candidates(
+                        cfg.get("api_key", ""), item["title"], media_type,
+                        year=item.get("year") or None, limit=5)
+                except Exception:
+                    found = []
+                best = None
+                for cand in found:
+                    score = match_score(item["title"], cand, item.get("year"))
+                    if best is None or score > best[0]:
+                        best = (score, cand)
+                if best and best[0] >= 70:
+                    try:
+                        info = engine._cached_provider(
+                            cfg.get("api_key", ""), media_type, best[1]["id"],
+                            (cfg.get("region") or "GB").upper())
+                        providers = sorted({provider_group(n) for n in
+                                            info.get("streaming_names", [])})
+                    except Exception:
+                        providers = []
+                    break
+        elif item["kind"] == "music":
+            local = {"title": item["title"], "artist": item.get("artist", ""),
+                     "album": "", "duration_sec": 0, "filepath": "",
+                     "bitrate": 0, "codec": ""}
+            CURRENT_CFG["cfg"] = cfg
+            try:
+                match = match_music_track(local, cfg)
+            except Exception:
+                match = None
+            hits = (match or {}).get("providers") or []
+            providers = sorted({provider_group(h.get("name")) for h in hits
+                                if isinstance(h, dict) and h.get("status") == "found"
+                                and h.get("name")})
+        else:
+            providers = []
+        usable = [p for p in providers if not subs_only or p in subs]
+        status = "available" if usable else "pending"
+        was_available = item.get("status") == "available"
+        DB.update_wanted_check(item["id"], providers, status)
+        if status == "available":
+            available += 1
+            if not was_available:
+                _fire_webhooks("wanted_available", {
+                    "title": item["title"], "kind": item["kind"],
+                    "providers": usable})
+    return available
+
+
+def _run_job(job):
+    cancel = job["_cancel"]
+    kind = job["kind"]
+    try:
+        if job["type"] == "probe":
+            rows = {r.get("filepath"): r for r in rows_for_kind(kind) if r.get("filepath")}
+            targets = job.get("_paths") or list(rows)
+            probed = failed = 0
+            for path in targets:
+                if cancel.is_set():
+                    job["status"] = "cancelled"
+                    break
+                info = ffprobe_streams(path)
+                if info and _apply_probe_info(rows.get(path, {}), kind, path, info):
+                    probed += 1
+                else:
+                    failed += 1
+                job["progress"] += 1
+            job["result"] = {"probed": probed, "failed": failed}
+            job["message"] = f"Probed {probed} file(s), {failed} failed"
+        elif job["type"] == "verify":
+            rows = {r.get("filepath"): r for r in rows_for_kind(kind) if r.get("filepath")}
+            targets = job.get("_paths") or list(rows)
+            counts = {"ok": 0, "corrupt": 0, "missing": 0, "empty": 0}
+            for path in targets:
+                if cancel.is_set():
+                    job["status"] = "cancelled"
+                    break
+                status, detail, info = _verify_file(path, kind)
+                counts[status] = counts.get(status, 0) + 1
+                row = rows.get(path)
+                if row is not None:
+                    updates = {"integrity_status": status,
+                               "integrity_detail": detail,
+                               "integrity_checked_at": datetime.now().isoformat(timespec="seconds")}
+                    if info:
+                        updates.update({k: v for k, v in info.items()
+                                        if v not in (None, "", []) and v != 0})
+                    _apply_probe_info(row, kind, path, updates)
+                job["progress"] += 1
+            job["result"] = counts
+            job["message"] = (f"Verified {sum(counts.values())} file(s): "
+                              f"{counts.get('ok', 0)} ok, {counts.get('corrupt', 0)} corrupt, "
+                              f"{counts.get('missing', 0)} missing, {counts.get('empty', 0)} empty")
+        elif job["type"] == "wanted-check":
+            items = DB.list_wanted(kind if kind in LIBRARY_KINDS else None)
+            job["total"] = len(items)
+            available = _check_wanted_items(
+                kind if kind in LIBRARY_KINDS else None)
+            job["progress"] = len(items)
+            job["result"] = {"available": available, "checked": len(items)}
+            job["message"] = f"{available} wanted title(s) now available"
+        if job["status"] != "cancelled":
+            job["status"] = "done"
+    except Exception as exc:
+        job["status"] = "error"
+        job["message"] = f"Job failed: {exc}"
+        add_error(f"Background job {job['type']} failed: {exc}")
+    job["finished"] = datetime.now().isoformat(timespec="seconds")
+    publish_state()
+
+
+@app.route("/api/jobs", methods=["GET", "POST"])
+def jobs_endpoint():
+    if request.method == "GET":
+        with JOBS_LOCK:
+            jobs = sorted(JOBS.values(), key=lambda j: j["started"], reverse=True)[:20]
+        return jsonify({"jobs": [_job_public(j) for j in jobs]})
+    data = request.get_json(silent=True) or {}
+    job_type = data.get("type") or ""
+    kind = data.get("library") if data.get("library") in LIBRARY_KINDS else requested_kind()
+    if job_type == "wanted-check" and data.get("library") == "all":
+        kind = "all"
+    if job_type not in ("probe", "verify", "wanted-check"):
+        return jsonify({"ok": False, "message": "Unknown job type."}), 400
+    if job_type in ("probe", "verify") and not shutil_which("ffprobe") \
+            and not (job_type == "verify" and kind == "comic"):
+        return jsonify({"ok": False,
+                        "message": "ffprobe was not found. Install ffmpeg first."}), 400
+    paths = data.get("paths")
+    if job_type == "wanted-check":
+        total = len(DB.list_wanted(kind))
+    else:
+        known = {r.get("filepath") for r in rows_for_kind(kind)}
+        total = len([p for p in paths if p in known]) if isinstance(paths, list) and paths else len(known)
+    job = _new_job(job_type, kind, total)
+    job["_paths"] = [p for p in paths if p in known] \
+        if isinstance(paths, list) and paths else None
+    threading.Thread(target=_run_job, args=(job,), daemon=True).start()
+    return jsonify({"ok": True, "job": _job_public(job)})
+
+
+@app.route("/api/jobs/<job_id>", methods=["GET", "POST"])
+def job_endpoint(job_id):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+    if job is None:
+        return jsonify({"ok": False, "message": "Job not found."}), 404
+    if request.method == "POST":
+        job["_cancel"].set()
+        job["status"] = "cancelled"
+        return jsonify({"ok": True, "job": _job_public(job)})
+    return jsonify({"job": _job_public(job)})
+
+
+@app.route("/api/wanted", methods=["GET", "POST"])
+def wanted_endpoint():
+    if request.method == "GET":
+        kind = request.args.get("library")
+        return jsonify({"items": DB.list_wanted(
+            kind if kind in LIBRARY_KINDS else None)})
+    data = request.get_json(silent=True) or {}
+    title = str(data.get("title") or "").strip()
+    kind = data.get("kind") if data.get("kind") in LIBRARY_KINDS else requested_kind()
+    if not title:
+        return jsonify({"ok": False, "message": "Title is required."}), 400
+    wanted_id = DB.add_wanted(kind, title, data.get("year") or "",
+                              data.get("artist") or "")
+    return jsonify({"ok": True, "id": wanted_id})
+
+
+@app.route("/api/wanted/<int:wanted_id>", methods=["DELETE"])
+def wanted_delete(wanted_id):
+    DB.delete_wanted(wanted_id)
+    return jsonify({"ok": True})
 
 
 @app.route("/api/analysis/probe", methods=["POST"])

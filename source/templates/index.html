@@ -111,6 +111,10 @@
                 <label>Folder</label
                 ><input id="folder" type="text" placeholder="C:\Media" />
               </div>
+              <p class="muted" style="font-size: 11px">
+                Multiple roots: separate with ; (e.g.
+                W:\Films; X:\Movies; Z:\Archive)
+              </p>
               <button class="btn sm" id="browseBtn" style="width: 100%">
                 Browse folders…
               </button>
@@ -416,6 +420,38 @@
                 ><input type="checkbox" id="notifyDone" /> Notify when a scan
                 finishes</label
               >
+              <div class="row">
+                <label>Upgrade min res</label
+                ><select id="upgradeRes">
+                  <option value="">Any resolution</option>
+                  <option value="720p">720p</option>
+                  <option value="1080p">1080p</option>
+                  <option value="4K">4K</option>
+                </select>
+              </div>
+              <div class="row">
+                <label>Upgrade min kbps</label
+                ><input
+                  id="upgradeBitrate"
+                  type="number"
+                  value="0"
+                  min="0"
+                  max="2000"
+                  placeholder="0 = off (music)"
+                />
+              </div>
+              <div class="row">
+                <label>Webhook URL</label
+                ><input
+                  id="webhookUrl"
+                  type="url"
+                  placeholder="https://ntfy.sh/... or Discord webhook"
+                />
+              </div>
+              <p class="muted" style="font-size: 11px">
+                Upgrade gates feed the Upgrade Candidates queue. The webhook
+                receives JSON events (scan_done, wanted_available).
+              </p>
             </div>
           <div class="card" id="scanPanelCard">
               <h2>Scan progress</h2>
@@ -507,6 +543,31 @@
                 ><span class="rail-label">Errors</span
                 ><span class="rail-count" id="countErr"></span>
               </button>
+              <button class="rail-item" data-queue="changes" type="button">
+                <span class="dot warn"></span
+                ><span class="rail-label">Availability Changes</span
+                ><span class="rail-count" id="countChanges"></span>
+              </button>
+              <button class="rail-item" data-queue="upgrades" type="button">
+                <span class="dot rent"></span
+                ><span class="rail-label">Upgrade Candidates</span
+                ><span class="rail-count" id="countUpgrades"></span>
+              </button>
+              <button class="rail-item" data-queue="orphans" type="button">
+                <span class="dot error"></span
+                ><span class="rail-label">Orphans (missing files)</span
+                ><span class="rail-count" id="countOrphans"></span>
+              </button>
+              <button class="rail-item" data-queue="unwatched" type="button">
+                <span class="dot dup"></span
+                ><span class="rail-label">Unwatched</span
+                ><span class="rail-count" id="countUnwatched"></span>
+              </button>
+              <button class="rail-item" data-queue="stale_unwatched" type="button">
+                <span class="dot dup"></span
+                ><span class="rail-label">Stale Unwatched (3y+)</span
+                ><span class="rail-count" id="countStale"></span>
+              </button>
             </div>
             <div class="rail-group">
               <h3>Utilities</h3>
@@ -517,6 +578,10 @@
               <button class="rail-item" id="analyserBtn" type="button">
                 <span class="rail-icon" aria-hidden="true">📊</span
                 ><span class="rail-label">Media Analyser</span>
+              </button>
+              <button class="rail-item" id="wantedBtn" type="button">
+                <span class="rail-icon" aria-hidden="true">☆</span
+                ><span class="rail-label">Wanted List</span>
               </button>
               <button class="rail-item" id="showsBtn" type="button">
                 <span class="rail-icon" aria-hidden="true">▶</span
@@ -547,7 +612,7 @@
                 ><span class="rail-label">Shortcuts</span>
               </button>
               <span class="muted rail-label" id="appVersion"
-                >StreamCheck v3.4.0</span
+                >StreamCheck v4.0.0</span
               >
             </div>
           </nav>
@@ -605,6 +670,12 @@
               >
                 <option>All codecs</option>
               </select>
+              <select id="smartSelect" aria-label="Smart collections" style="width: 150px">
+                <option value="">Smart collections…</option>
+              </select>
+              <button class="btn sm ghost" id="saveSmartBtn" type="button">
+                Save filter
+              </button>
             </div>
             <div id="bulkBar" class="bulkbar" hidden>
               <span id="bulkCount">0 selected</span>

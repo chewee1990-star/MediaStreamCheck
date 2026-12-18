@@ -426,7 +426,16 @@ async function renderReport() {
       </div>
       ${shelfHtml("safe_to_delete")}
       ${shelfHtml("rent_or_buy")}
-      ${shelfHtml("keep_local")}`;
+      ${shelfHtml("keep_local")}
+      ${
+        (d.history || []).length >= 2
+          ? `<div class="stat" style="margin-top:16px"><b>Library growth since previous scan</b><span class="mono"> ${
+              d.history[d.history.length - 1].count - d.history[0].count >= 0 ? "+" : ""
+            }${d.history[d.history.length - 1].count - d.history[0].count} files · ${
+              d.history[d.history.length - 1].bytes - d.history[0].bytes >= 0 ? "+" : "−"
+            }${fmtBytes(Math.abs(d.history[d.history.length - 1].bytes - d.history[0].bytes))}</span></div>`
+          : ""
+      }`;
     $("reportCsvBtn").onclick = () => {
       location.href = "/api/export?fmt=csv&library=" + libraryKind;
     };
@@ -588,6 +597,9 @@ async function loadConfig() {
   for (const [id, key] of Object.entries({
     source: "source",
     folder: "folder",
+    upgradeRes: "upgrade_min_resolution",
+    upgradeBitrate: "upgrade_min_bitrate_kbps",
+    webhookUrl: "webhook_url",
     apiKey: "api_key",
     region: "region",
     workers: "workers",
@@ -607,6 +619,8 @@ async function loadConfig() {
   }))
     $(id).value = config[key] ?? $(id).value;
   $("source").value = config.source || "Folder";
+  if (config.folders?.length) $("folder").value = config.folders.join("; ");
+  buildSmartOptions();
   $("region").value = config.region || "GB";
   $("workers").value = String(config.workers || 4);
   $("offline").checked = !!config.offline;
@@ -696,7 +710,12 @@ function collectConfig() {
     check_kobo_comics: $("checkKoboComics").checked,
     comicvine_key: $("comicvineKey").value,
     source: $("source").value,
-    folder: $("folder").value,
+    folder: $("folder").value.split(";").map((s) => s.trim()).filter(Boolean)[0] || $("folder").value,
+    folders: $("folder").value.split(";").map((s) => s.trim()).filter(Boolean),
+    upgrade_min_resolution: $("upgradeRes")?.value || "",
+    upgrade_min_bitrate_kbps: parseInt($("upgradeBitrate")?.value || 0) || 0,
+    webhook_url: $("webhookUrl")?.value.trim() || "",
+    smart_collections: config.smart_collections || [],
     api_key: $("apiKey").value,
     region: $("region").value,
     workers: parseInt($("workers").value),
@@ -782,7 +801,10 @@ async function loadResults(reset = true) {
     completeSet,
   );
   updateCodecOptions(rows.map((r) => r.codec), completeSet);
-  if (reset) selected.clear();
+  if (reset) {
+    selected.clear();
+    queueRendered = 400;
+  }
   cursor = displayRowsFor(rows).length ? Math.min(Math.max(cursor, 0), displayRowsFor(rows).length - 1) : -1;
   renderQueue();
   if (cursor >= 0) selectRow(cursor, { keepScroll: true });
@@ -830,7 +852,9 @@ let queue = "all",
   inspectorSelCand = null,
   inspGen = 0,
   undoPaths = [],
-  undoActionId = null;
+  undoActionId = null,
+  queueRendered = 400,
+  queueObserver = null;
 const candCache = new Map();
 const QUEUE_LABELS = {
   all: "All Media",
@@ -840,6 +864,11 @@ const QUEUE_LABELS = {
   needs_review: "Needs Review",
   duplicates: "Duplicates",
   error: "Errors",
+  changes: "Availability Changes",
+  upgrades: "Upgrade Candidates",
+  orphans: "Orphans (missing files)",
+  unwatched: "Unwatched",
+  stale_unwatched: "Stale Unwatched (3y+)",
 };
 function middlTruncate(s, n = 36) {
   s = String(s || "");
@@ -923,6 +952,16 @@ function queueEmptyText() {
     return "Nothing is rent-or-buy only right now — everything here is streaming on your services, kept local, or waiting review.";
   if (queue === "keep_local")
     return "Nothing is marked Keep Local yet — lock a file with Keep Local (L key or button) and it will be pinned here, safe from Safe-to-Delete verdicts.";
+  if (queue === "changes")
+    return "No availability changes since the previous scan — provider changes are tracked from your second scan onwards.";
+  if (queue === "upgrades")
+    return "No upgrade candidates — set an upgrade quality gate in Sources & Scan (upgrade min resolution/bitrate) to populate this queue.";
+  if (queue === "orphans")
+    return "No orphaned entries — every indexed file still exists at its scanned path.";
+  if (queue === "unwatched")
+    return "Everything here has watch data, or nothing is marked unwatched.";
+  if (queue === "stale_unwatched")
+    return "Nothing has been sitting unwatched for 3+ years (watch history comes from Plex/Jellyfin scans).";
   return LIBRARY_VIEWS[libraryKind].empty;
 }
 function renderQueue() {
@@ -938,47 +977,70 @@ function renderQueue() {
     listEl.style.display = "block";
     if (!displayRows.length) {
       listEl.innerHTML = `<div class="empty">${queueEmptyText()}</div>`;
-    } else if (density === "grouped" && queue === "all") {
-      let html = "";
-      const bucketOrder = [
-        "safe_to_delete",
-        "rent_or_buy",
-        "keep_local",
-        "needs_review",
-        "error",
-      ];
-      for (const b of bucketOrder) {
-        const brows = displayRows
-          .map((r, i) => [r, i])
-          .filter(([r]) => (r.decision || "keep_local") === b);
-        if (!brows.length) continue;
-        const bytes = brows.reduce((a, [r]) => a + (+r.file_size || 0), 0);
-        html += `<div class="group-head">${esc(QUEUE_LABELS[b] || b)} — ${fmtBytes(bytes)}</div>`;
+    } else {
+      // Build the full chunk list, then render only a window of it so huge
+      // libraries don't create 15k DOM nodes up front. Scrolling near the
+      // bottom (sentinel) grows the window.
+      const parts = [];
+      if (density === "grouped" && queue === "all") {
+        const bucketOrder = [
+          "safe_to_delete",
+          "rent_or_buy",
+          "keep_local",
+          "needs_review",
+          "error",
+        ];
+        for (const b of bucketOrder) {
+          const brows = displayRows
+            .map((r, i) => [r, i])
+            .filter(([r]) => (r.decision || "keep_local") === b);
+          if (!brows.length) continue;
+          const bytes = brows.reduce((a, [r]) => a + (+r.file_size || 0), 0);
+          parts.push(`<div class="group-head">${esc(QUEUE_LABELS[b] || b)} — ${fmtBytes(bytes)}</div>`);
+          let lastParent = "";
+          for (const [r, i] of brows) {
+            const parent = rowParent(r);
+            if (parent && parent !== lastParent) {
+              parts.push(`<div class="parent-head">${esc(parent)}</div>`);
+              lastParent = parent;
+            }
+            parts.push(queueRowHtml(r, i));
+          }
+        }
+      } else if (density === "grouped") {
         let lastParent = "";
-        for (const [r, i] of brows) {
+        displayRows.forEach((r, i) => {
           const parent = rowParent(r);
           if (parent && parent !== lastParent) {
-            html += `<div class="parent-head">${esc(parent)}</div>`;
+            parts.push(`<div class="parent-head">${esc(parent)}</div>`);
             lastParent = parent;
           }
-          html += queueRowHtml(r, i);
-        }
+          parts.push(queueRowHtml(r, i));
+        });
+      } else {
+        displayRows.forEach((r, i) => parts.push(queueRowHtml(r, i)));
       }
-      listEl.innerHTML = html;
-    } else if (density === "grouped") {
-      let html = "";
-      let lastParent = "";
-      displayRows.forEach((r, i) => {
-        const parent = rowParent(r);
-        if (parent && parent !== lastParent) {
-          html += `<div class="parent-head">${esc(parent)}</div>`;
-          lastParent = parent;
-        }
-        html += queueRowHtml(r, i);
-      });
-      listEl.innerHTML = html;
-    } else {
-      listEl.innerHTML = displayRows.map((r, i) => queueRowHtml(r, i)).join("");
+      const limit = Math.max(queueRendered, cursor + 500);
+      const shown = parts.slice(0, limit);
+      listEl.innerHTML =
+        shown.join("") +
+        (parts.length > shown.length
+          ? '<div id="queueSentinel" class="muted" style="padding:10px;text-align:center">Loading more…</div>'
+          : "");
+      const sentinel = $("queueSentinel");
+      if (sentinel && window.IntersectionObserver) {
+        queueObserver?.disconnect();
+        queueObserver = new IntersectionObserver(
+          (entries) => {
+            if (entries.some((e) => e.isIntersecting)) {
+              queueRendered += 400;
+              renderQueue();
+            }
+          },
+          { root: listEl, rootMargin: "600px" },
+        );
+        queueObserver.observe(sentinel);
+      }
     }
   }
   updateQueueHead();
@@ -1021,6 +1083,11 @@ async function refreshRail() {
     syncText("countReview", d.buckets.needs_review.count);
     syncText("countErr", d.buckets.error.count);
     syncText("countDup", d.duplicates ?? rows.filter((r) => r.duplicate).length);
+    syncText("countChanges", d.changes ?? "");
+    syncText("countUpgrades", d.upgrades?.count ?? "");
+    syncText("countOrphans", d.orphans ?? "");
+    syncText("countUnwatched", d.unwatched ?? "");
+    syncText("countStale", d.stale_unwatched ?? "");
   } catch (_) {}
 }
 function showUndoBtn() {
@@ -1188,6 +1255,10 @@ function bindQueueUI() {
     clearTimeout(queueFilterTimer);
     queueFilterTimer = setTimeout(() => loadResults(false), 450);
   });
+  $("smartSelect").onchange = (e) => {
+    if (e.target.value !== "") applySmartCollection(parseInt(e.target.value));
+  };
+  $("saveSmartBtn").onclick = () => saveSmartCollection();
   $("sortSelect").onchange = (e) => {
     const [k, d] = e.target.value.split(":");
     sortKey = k;
@@ -1362,13 +1433,25 @@ function bindKeyboard() {
 function renderGrid() {
   const g = $("gridView");
   const v = LIBRARY_VIEWS[libraryKind];
-  g.innerHTML = displayRows
+  const limit = Math.max(queueRendered, cursor + 500);
+  const slice = displayRows.slice(0, limit);
+  g.innerHTML =
+    slice
     .map((r) => {
       const idx = displayRows.indexOf(r);
       const artwork = proxyArt(v.artwork(r));
       return `<div class="tile" role="button" tabindex="0" aria-label="Details for ${esc(r.matched || r.title)}" onclick="detail(${idx})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();detail(${idx})}" >${artwork ? `<img loading="lazy" src="${esc(artwork)}" alt="">` : '<div style="aspect-ratio:2/3;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:28px">◈</div>'}<div><b>${esc(r.matched || r.title)}</b><br><span class="muted">${v.gridSub(r)}</span>${r.needs_review ? '<span class="pill review">review</span>' : ""}</div></div>`;
     })
-    .join("");
+    .join("") +
+    (displayRows.length > slice.length
+      ? `<button class="btn sm" id="gridMoreBtn" style="grid-column:1/-1">Show more tiles…</button>`
+      : "");
+  const moreBtn = $("gridMoreBtn");
+  if (moreBtn)
+    moreBtn.onclick = () => {
+      queueRendered += 400;
+      renderGrid();
+    };
 }
 
 function setView(v) {
@@ -2329,6 +2412,164 @@ async function showHealth() {
     `<div class="grid2">${stats.map((s) => `<div class="stat"><div class="big">${esc(s[1])}</div><div class="label">${esc(s[0])}</div></div>`).join("")}</div>${mix(d.res_label, d.res)}${mix(d.codec_label, d.codec)}${mix(d.cert_label, d.cert)}${mix("CONFIDENCE MIX", d.confidence)}<div style="margin-top:14px"><button class="btn sm" onclick="location.href='/api/db/export'">Download database backup</button></div>`,
   );
 }
+function buildSmartOptions() {
+  const sel = $("smartSelect");
+  if (!sel) return;
+  const cur = sel.value;
+  sel.innerHTML =
+    '<option value="">Smart collections…</option>' +
+    (config.smart_collections || [])
+      .map((c, i) => `<option value="${i}">${esc(c.name)}</option>`)
+      .join("");
+  if (cur) sel.value = cur;
+}
+function applySmartCollection(idx) {
+  const c = (config.smart_collections || [])[idx];
+  if (!c) return;
+  queue = c.queue && QUEUE_LABELS[c.queue] ? c.queue : "all";
+  document
+    .querySelectorAll(".rail-item[data-queue]")
+    .forEach((b) => b.classList.toggle("active", b.dataset.queue === queue));
+  if (c.service && c.service !== "All services") {
+    updateServiceOptions([c.service]);
+    $("serviceFilter").value = c.service;
+    serviceTouched = true;
+  }
+  if (c.codec && c.codec !== "All codecs") {
+    updateCodecOptions([c.codec]);
+    $("codecFilter").value = c.codec;
+    codecTouched = true;
+  }
+  $("search").value = c.text || "";
+  if (c.sort) {
+    $("sortSelect").value = c.sort;
+    const [k, d] = c.sort.split(":");
+    sortKey = k;
+    sortDir = parseInt(d) || 1;
+  }
+  page = 0;
+  loadResults();
+}
+function saveSmartCollection() {
+  showModal(
+    "Save smart collection",
+    `<div class="row"><label>Name</label><input id="smartName" type="text" placeholder="e.g. Big safe-to-delete unwatched"></div>
+   <p class="muted">Saves the current queue, service/codec filters, search text, and sort.</p>
+   <div style="display:flex;gap:8px;margin-top:12px">
+     <button class="btn primary sm" id="smartSaveBtn">Save</button>
+     <button class="btn sm ghost" onclick="closeModal()">Cancel</button>
+   </div>`,
+  );
+  $("smartSaveBtn").onclick = async () => {
+    const name = $("smartName").value.trim();
+    if (!name) return;
+    config.smart_collections = [
+      ...(config.smart_collections || []),
+      {
+        name,
+        queue,
+        service: $("serviceFilter").value,
+        codec: $("codecFilter").value,
+        text: $("search").value,
+        sort: $("sortSelect").value,
+      },
+    ];
+    await saveConfig();
+    buildSmartOptions();
+    closeModal();
+    toast("Smart collection saved");
+  };
+}
+async function pollJob(jobId, btn) {
+  return new Promise((resolve) => {
+    const timer = setInterval(async () => {
+      try {
+        const r = await api("/api/jobs/" + jobId);
+        const j = r.job;
+        if (btn) btn.textContent = `${j.type}… ${j.progress}/${j.total}`;
+        if (j.status !== "running") {
+          clearInterval(timer);
+          resolve(j);
+        }
+      } catch (_) {
+        clearInterval(timer);
+        resolve(null);
+      }
+    }, 1200);
+  });
+}
+async function showWanted() {
+  showUtility("Wanted list", '<p class="muted">Loading…</p>');
+  let items = [];
+  try {
+    items = (await api("/api/wanted")).items || [];
+  } catch (_) {}
+  const rows = items.length
+    ? items
+        .map(
+          (w) =>
+            `<tr><td><b>${esc(w.title)}</b> ${w.year ? "(" + esc(w.year) + ")" : ""}<div class="muted" style="font-size:11px">${esc(w.kind)}${w.artist ? " · " + esc(w.artist) : ""}</div></td><td>${w.status === "available" ? '<span class="pill stream">Available</span>' : '<span class="pill review">Pending</span>'}</td><td>${esc((w.providers || []).join(", ") || "—")}</td><td class="mono">${w.last_checked_at ? new Date(w.last_checked_at * 1000).toISOString().slice(0, 16).replace("T", " ") : "—"}</td><td><button class="btn sm ghost" data-wanted-del="${w.id}">Remove</button></td></tr>`,
+        )
+        .join("")
+    : "";
+  showUtility(
+    "Wanted list",
+    `<p class="muted">Titles you don't own yet. <b>Check now</b> searches providers for each one; items on your subscribed services (or anywhere, if subs-only is off) become Available. Scheduled scans check automatically, and a webhook fires when something becomes available.</p>
+   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin-bottom:12px">
+     <label>Title<input id="wantedTitle" type="text" placeholder="Film / album / book title"></label>
+     <label>Year<input id="wantedYear" type="text" style="width:80px" placeholder="optional"></label>
+     <label>Artist/Author<input id="wantedArtist" type="text" placeholder="optional"></label>
+     <label>Type<select id="wantedKind"><option value="video">Films & TV</option><option value="music">Music</option><option value="audiobook">Audiobook</option><option value="comic">Comic</option></select></label>
+     <button class="btn sm" id="wantedAdd">Add</button>
+     <button class="btn sm primary" id="wantedCheck">Check now</button>
+   </div>
+   ${
+     items.length
+       ? `<table class="offers-table"><thead><tr><th>Title</th><th>Status</th><th>Streaming on</th><th>Last checked</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
+       : '<p class="muted">Nothing wanted yet — add a title above.</p>'
+   }`,
+  );
+  document.querySelectorAll("[data-wanted-del]").forEach((b) => {
+    b.onclick = async () => {
+      await fetch("/api/wanted/" + b.dataset.wantedDel, { method: "DELETE", headers: { "X-Requested-With": "fetch" } });
+      showWanted();
+    };
+  });
+  $("wantedAdd").onclick = async () => {
+    const title = $("wantedTitle").value.trim();
+    if (!title) return;
+    await api("/api/wanted", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title,
+        year: $("wantedYear").value.trim(),
+        artist: $("wantedArtist").value.trim(),
+        kind: $("wantedKind").value,
+      }),
+    });
+    showWanted();
+  };
+  $("wantedCheck").onclick = async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const r = await api("/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "wanted-check", library: "all" }),
+      });
+      const job = await pollJob(r.job.id, btn);
+      toast(job?.message || "Check finished");
+    } catch (err) {
+      toast("Check failed: " + err.message);
+    }
+    showWanted();
+  };
+  const kindSel = $("wantedKind");
+  if (kindSel) kindSel.value = libraryKind;
+}
+
 const ANALYSIS_DIMS = [
   ["container", "Container"],
   ["video_codec", "Video codec"],
@@ -2343,6 +2584,8 @@ const ANALYSIS_DIMS = [
   ["audio_language", "Audio languages"],
   ["subtitle_language", "Subtitle languages"],
   ["type", "Type"],
+  ["edition", "Edition"],
+  ["integrity", "Integrity"],
 ];
 const PLOT_METRICS = [
   ["duration_sec", "Duration"],
@@ -2453,9 +2696,12 @@ async function showAnalyser() {
      ${barCard("Audio languages", "audio_language")}
      ${barCard("Subtitle languages", "subtitle_language")}
      ${barCard("Duration", "duration_group")}
+     ${barCard("Integrity", "integrity")}
+     ${barCard("Edition", "edition")}
    </div>
    <div id="analyserFiles" class="analyser-files"><p class="muted">Select a bar or value to list its files.</p></div>
    <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap">
+     <button class="btn sm" id="verifyBtn">Verify files (background)</button>
      <button class="btn sm" id="probeBtn">Probe library with ffprobe…</button>
      <button class="btn sm ghost" onclick="closeUtility()">Close</button>
    </div>`,
@@ -2486,6 +2732,24 @@ async function showAnalyser() {
     }
   };
   $("probeBtn").onclick = (e) => probeLibrary(e.currentTarget);
+  const verifyBtn = $("verifyBtn");
+  if (verifyBtn)
+    verifyBtn.onclick = async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const r = await api("/api/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ type: "verify", library: libraryKind }),
+        });
+        const job = await pollJob(r.job.id, btn);
+        toast(job?.message || "Verify finished");
+      } catch (err) {
+        toast("Verify failed: " + err.message);
+      }
+      showAnalyser();
+    };
   drawAnalyserPlot();
 }
 async function loadAnalyserFiles(dim, value, chip) {
@@ -3432,6 +3696,7 @@ $("serverBtn").onclick = showServer;
 $("showsBtn").onclick = showShows;
 $("healthBtn").onclick = showHealth;
 $("analyserBtn").onclick = showAnalyser;
+$("wantedBtn").onclick = showWanted;
 $("errorsBtn").onclick = async () => {
   const d = await api("/api/errors");
   showUtility(
@@ -3558,6 +3823,9 @@ document.querySelectorAll("th[data-s]").forEach(
   "apiKey",
   "region",
   "workers",
+  "upgradeRes",
+  "upgradeBitrate",
+  "webhookUrl",
   "exclude",
   "offline",
   "enrich",
