@@ -958,10 +958,13 @@ function queueEmptyText() {
     return "No upgrade candidates — set an upgrade quality gate in Sources & Scan (upgrade min resolution/bitrate) to populate this queue.";
   if (queue === "orphans")
     return "No orphaned entries — every indexed file still exists at its scanned path.";
-  if (queue === "unwatched")
-    return "Everything here has watch data, or nothing is marked unwatched.";
-  if (queue === "stale_unwatched")
-    return "Nothing has been sitting unwatched for 3+ years (watch history comes from Plex/Jellyfin scans).";
+  if (queue === "unwatched" || queue === "stale_unwatched") {
+    if (libraryKind !== "video")
+      return "Watch history (watched / last watched) is only tracked for Films & TV scans from Plex/Jellyfin — this library has no watch data.";
+    return queue === "unwatched"
+      ? "Everything here has been watched."
+      : "Nothing has been sitting unwatched for 3+ years.";
+  }
   return LIBRARY_VIEWS[libraryKind].empty;
 }
 function renderQueue() {

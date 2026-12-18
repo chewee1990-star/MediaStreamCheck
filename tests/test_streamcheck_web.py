@@ -1491,6 +1491,28 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("pendingUrlService", js)
         self.assertIn("providerGroup", js)
 
+    def test_76_audit_cache_and_watch_gating(self):
+        # Orphan cache: force-compute finds missing, cached read is instant.
+        present = os.path.join(BASE, "present.mp3")
+        with open(present, "wb") as fh:
+            fh.write(b"x")
+        rows = [{"filepath": present}, {"filepath": os.path.join(BASE, "gone.mp3")}]
+        paths, ready = web._orphan_paths("music", rows, force=True)
+        self.assertTrue(ready)
+        self.assertEqual(paths, {rows[1]["filepath"]})
+        # Unwatched/stale counts are video-only in the report.
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{"filepath": present, "title": "A", "matched": "A",
+                           "type": "Music", "file_size": 1, "watched": False}]
+        try:
+            r = self.client.get("/api/report?library=music").get_json()
+            self.assertEqual(r["unwatched"], 0)
+            rows = self.client.get(
+                "/api/results?library=music&queue=unwatched").get_json()
+            self.assertEqual(rows, [])
+        finally:
+            web.MUSIC_ROWS = old_rows
+
     def test_72_snapshots_changes_and_reconcile(self):
         # Snapshot pruning keeps newest 2; diff detects provider changes.
         web.DB.put_snapshot("music", {"taken_at": "2026-01-01T00:00:00",

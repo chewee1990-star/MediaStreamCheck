@@ -3160,6 +3160,39 @@ def _is_stale_unwatched(row):
     return ref is not None and (datetime.now() - ref).days > 3 * 365
 
 
+_ORPHAN_CACHE = {"at": 0.0, "kind": None, "paths": set(), "computing": False}
+
+
+def _orphan_paths(kind, rows, force=False):
+    """Missing-file paths for a library. Statting 15k network files takes
+    ~30s, so results are cached (5 min) and refreshed in the background;
+    report/rail callers get the stale answer instantly (ready=False)."""
+    now = time.time()
+    cache = _ORPHAN_CACHE
+    fresh = cache["kind"] == kind and now - cache["at"] < 300
+    if fresh and not force:
+        return cache["paths"], True
+    if force:
+        paths = {r["filepath"] for r in rows
+                 if r.get("filepath") and not os.path.exists(r["filepath"])}
+        cache.update(at=time.time(), kind=kind, paths=paths, computing=False)
+        return paths, True
+    if cache["computing"] and cache["kind"] == kind:
+        return cache["paths"], False
+
+    def _bg():
+        try:
+            paths = {r["filepath"] for r in rows
+                     if r.get("filepath") and not os.path.exists(r["filepath"])}
+            cache.update(at=time.time(), kind=kind, paths=paths, computing=False)
+        except Exception:
+            cache["computing"] = False
+
+    cache.update(kind=kind, computing=True)
+    threading.Thread(target=_bg, daemon=True).start()
+    return cache["paths"], False
+
+
 def _previous_snapshot_files(kind):
     snaps = DB.load_snapshots(kind)
     if len(snaps) < 2:
@@ -3369,12 +3402,14 @@ def filtered_rows(kind=None):
         gate_cfg = apply_env_secrets(load_config())
         rows = [r for r in rows if _is_upgrade_candidate(r, lib_kind, gate_cfg)]
     elif queue == "orphans":
-        rows = [r for r in rows
-                if r.get("filepath") and not os.path.exists(r["filepath"])]
+        missing, _ready = _orphan_paths(lib_kind, rows, force=True)
+        rows = [r for r in rows if r.get("filepath") in missing]
     elif queue == "unwatched":
-        rows = [r for r in rows if _is_unwatched(r)]
+        rows = ([r for r in rows if _is_unwatched(r)]
+                if lib_kind == "video" else [])
     elif queue == "stale_unwatched":
-        rows = [r for r in rows if _is_stale_unwatched(r)]
+        rows = ([r for r in rows if _is_stale_unwatched(r)]
+                if lib_kind == "video" else [])
     elif queue in DECISION_BUCKETS:
         rows = [r for r in rows if r.get("decision") == queue]
     sort_key = q.get("sort") or ""
@@ -5085,10 +5120,12 @@ def availability_report():
         "changes": changes,
         "upgrades": {"count": len(upgrade_rows),
                      "bytes": sum(int(r.get("file_size") or 0) for r in upgrade_rows)},
-        "orphans": sum(1 for r in rows
-                       if r.get("filepath") and not os.path.exists(r["filepath"])),
-        "unwatched": sum(1 for r in rows if _is_unwatched(r)),
-        "stale_unwatched": sum(1 for r in rows if _is_stale_unwatched(r)),
+        "orphans": (len(_orphan_paths(kind, rows)[0])
+                    if _orphan_paths(kind, rows)[1] else None),
+        "unwatched": (sum(1 for r in rows if _is_unwatched(r))
+                      if kind == "video" else 0),
+        "stale_unwatched": (sum(1 for r in rows if _is_stale_unwatched(r))
+                            if kind == "video" else 0),
         "history": history,
         "last_updated": max([str(r.get("last_seen") or "") for r in rows], default=""),
     })
