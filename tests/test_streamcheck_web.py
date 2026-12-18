@@ -1292,7 +1292,7 @@ class WebApiTests(unittest.TestCase):
         old_rows = web.MUSIC_ROWS
         web.MUSIC_ROWS = [
             {"filepath": r"C:\m\a.mp3", "title": "A", "matched": "A",
-             "type": "Music", "streaming_names": ["Spotify"],
+             "type": "Music", "streaming_names": ["Spotify", "Deezer"],
              "provider_names": ["Spotify", "Deezer"], "rent_buy_names": [],
              "music_providers": [{"name": "YouTube Music", "status": "found"}],
              "file_size": 10},
@@ -1434,7 +1434,7 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(web.provider_group("Netflix Standard with Ads"), "Netflix")
         self.assertEqual(web.provider_group("Amazon Prime Video with Ads"), "Prime Video")
         self.assertEqual(web.provider_group("Amazon Prime Video"), "Prime Video")
-        rows = [{"provider_names": ["Netflix", "Netflix Standard with Ads",
+        rows = [{"streaming_names": ["Netflix", "Netflix Standard with Ads",
                                      "Amazon Prime Video", "Prime Video"]}]
         self.assertEqual(web.all_services(rows), ["Netflix", "Prime Video"])
         row = {"filepath": r"C:\v\Film.mkv", "title": "Film", "matched": "Film",
@@ -1467,6 +1467,48 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("analyserVideo", js)
         self.assertIn("pendingUrlService", js)
         self.assertIn("providerGroup", js)
+
+    def test_71_streaming_service_filter_and_manual_search(self):
+        self.assertEqual(
+            web.provider_group("Amazon Prime Video Free with Ads"), "Prime Video")
+        self.assertEqual(web.provider_group("Prime Video with Ads"), "Prime Video")
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{"filepath": r"C:\m\a.mp3", "title": "A",
+                           "matched": "A", "type": "Music", "file_size": 1,
+                           "streaming_names": ["BBC iPlayer"],
+                           "provider_names": ["BBC iPlayer", "Prime Video"]}]
+        try:
+            rows = self.client.get(
+                "/api/results?library=music&service=Prime+Video").get_json()
+            self.assertEqual(rows, [])
+            rows = self.client.get(
+                "/api/results?library=music&service=BBC+iPlayer").get_json()
+            self.assertEqual(len(rows), 1)
+        finally:
+            web.MUSIC_ROWS = old_rows
+        # Manual-correction search uses the supplied query, not the row title.
+        old_results = web.engine.all_results
+        seen = {}
+        web.engine.all_results = [{"filepath": r"C:\v\Wrong (1999).mkv",
+                                   "title": "Wrong", "matched": "Wrong (1999)",
+                                   "type": "Film", "year": "1999",
+                                   "tmdb_id": 1, "match_confidence": 40,
+                                   "needs_review": True, "file_size": 10}]
+        old_search = web.engine.search_candidates
+        web.engine.search_candidates = lambda k, t, mt, year=None, limit=5: (
+            seen.update(title=t, year=year, media_type=mt) or
+            [{"id": 99, "title": "Right Title", "year": "2001",
+              "confidence": 90, "poster_path": ""}])
+        try:
+            r = self.client.get(
+                "/api/candidates?library=video&path=" +
+                r"C:\v\Wrong (1999).mkv" + "&q=Right+Title&year=2001")
+            self.assertEqual(seen["title"], "Right Title")
+            self.assertEqual(seen["year"], "2001")
+            self.assertEqual(r.get_json()["candidates"][0]["id"], "99")
+        finally:
+            web.engine.search_candidates = old_search
+            web.engine.all_results = old_results
 
 
 if __name__ == "__main__":

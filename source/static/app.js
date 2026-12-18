@@ -1476,7 +1476,17 @@ const PROVIDER_GROUPS_JS = {
 };
 function providerGroup(name) {
   const text = String(name || "").trim();
-  return PROVIDER_GROUPS_JS[text.toLowerCase()] || text;
+  let key = text.toLowerCase();
+  for (const suf of [" standard with ads", " basic with ads", " free with ads", " with ads"]) {
+    if (key.endsWith(suf)) {
+      key = key.slice(0, -suf.length);
+      return (
+        PROVIDER_GROUPS_JS[key] ||
+        key.replace(/\b\w/g, (c) => c.toUpperCase())
+      );
+    }
+  }
+  return PROVIDER_GROUPS_JS[key] || text;
 }
 function platformSearchUrl(name, r) {
   const fn =
@@ -1682,6 +1692,8 @@ const HELP_TEXT = {
   inspQuarantine:
     "Move the file into the quarantine folder. Nothing is permanently deleted — Undo restores it.",
   inspRematch: "Open manual re-match search for this file.",
+  inspCorrect:
+    "Search for the correct title and apply that exact match (film/show edition, or re-match music/audiobook/comic with a corrected title).",
   inspFolder: "Open this file in your file manager.",
   inspFolderBtn: "Open this file's folder in your file manager.",
   inspFolder2: "Open this file's folder in your file manager.",
@@ -1737,6 +1749,7 @@ function wireInspectorActions(r) {
   on("inspQuarantine", () => openQuarantine([r.filepath]));
   on("inspDelete", () => openDelete([r.filepath]));
   on("inspRematch", () => rematchRow(r));
+  on("inspCorrect", () => openManualCorrect(r));
   on("inspFolder", () =>
     openTarget(r.filepath, "folder"),
   );
@@ -1762,6 +1775,113 @@ function inspectorHead(r) {
    <button class="btn sm ghost" id="inspFolder" aria-label="Open folder" title="Open folder">📂</button>
    <button class="btn sm ghost" id="inspRecheck" aria-label="Re-check now" title="Re-check now">⟳</button>
   </div>`;
+}
+function openManualCorrect(r) {
+  const isVideo = libraryKind === "video";
+  showModal(
+    "Correct match",
+    `<p class="muted">Search for the correct ${isVideo ? "film/show" : "title"} if the current match is wrong.
+     Current match: <b>${esc(r.matched || "—")}</b></p>
+   <div class="row"><label>Title</label><input id="correctTitle" value="${esc(r.title || r.matched || "")}"></div>
+   ${
+     isVideo
+       ? `<div class="row"><label>Year</label><input id="correctYear" value="${esc(r.year || "")}" placeholder="optional"></div>
+   <div class="row"><label>Type</label><select id="correctType"><option value="movie" ${r.type !== "TV" ? "selected" : ""}>Film</option><option value="tv" ${r.type === "TV" ? "selected" : ""}>TV show</option></select></div>`
+       : `<div class="row"><label>${libraryKind === "audiobook" ? "Author" : "Artist"}</label><input id="correctArtist" value="${esc(r.artist || r.author || "")}"></div>`
+   }
+   <div id="correctResults"></div>
+   <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap">
+     ${
+       isVideo
+         ? `<button class="btn sm" id="correctSearch">Search</button>
+     <button class="btn primary sm" id="correctApply">Apply selected match</button>`
+         : `<button class="btn primary sm" id="correctApply">Re-match with this title</button>`
+     }
+     <button class="btn sm ghost" onclick="closeModal()">Cancel</button>
+   </div>`,
+  );
+  if (isVideo) {
+    $("correctSearch").onclick = async () => {
+      const q = $("correctTitle").value.trim();
+      if (!q) return;
+      const box = $("correctResults");
+      box.innerHTML = '<p class="muted">Searching…</p>';
+      try {
+        const d = await api(
+          "/api/candidates?library=video&path=" +
+            encodeURIComponent(r.filepath) +
+            "&q=" +
+            encodeURIComponent(q) +
+            "&year=" +
+            encodeURIComponent($("correctYear").value.trim()) +
+            "&type=" +
+            encodeURIComponent($("correctType").value),
+        );
+        const list = d.candidates || [];
+        box.innerHTML = list.length
+          ? list
+              .map(
+                (c, i) =>
+                  `<label class="cand ${i === 0 ? "sel" : ""}"><input type="radio" name="correctCand" value="${esc(c.id)}" ${i === 0 ? "checked" : ""}>
+                   ${c.posterUrl ? `<img class="cand-thumb" loading="lazy" src="${esc(proxyArt(c.posterUrl))}" alt="">` : '<div class="qthumb placeholder">◈</div>'}
+                   <div class="cand-main"><div class="cand-title">${esc(c.title)} ${c.year ? "(" + esc(c.year) + ")" : ""}</div>
+                   <div class="cand-conf"><div class="conf-bar"><span style="width:${Math.round(c.confidence || 0)}%"></span></div><span class="mono">${Math.round(c.confidence || 0)}%</span></div>
+                   <div class="cand-offers">${(c.offers || []).map((o) => `<span class="pill">${esc(o.provider)}</span>`).join("")}</div></div></label>`,
+              )
+              .join("")
+          : '<p class="muted">No results — try a different title or year.</p>';
+        box.querySelectorAll('input[name="correctCand"]').forEach((rd) => {
+          rd.onchange = () =>
+            box
+              .querySelectorAll(".cand")
+              .forEach((el) => el.classList.toggle("sel", el.contains(rd)));
+        });
+      } catch (e) {
+        box.innerHTML = `<p class="muted">Search failed: ${esc(e.message)}</p>`;
+      }
+    };
+    $("correctApply").onclick = async () => {
+      const sel = document.querySelector('input[name="correctCand"]:checked');
+      if (!sel) {
+        toast("Search first and choose the correct result");
+        return;
+      }
+      try {
+        const res = await api("/api/candidates/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            path: r.filepath,
+            library: libraryKind,
+            candidate_id: String(sel.value),
+          }),
+        });
+        closeModal();
+        candCache.delete(libraryKind + "|" + r.filepath);
+        toast("Match corrected: " + (res.matched || ""));
+        loadResults();
+      } catch (e) {
+        toast("Could not apply match: " + e.message);
+      }
+    };
+  } else {
+    $("correctApply").onclick = async () => {
+      const t = $("correctTitle").value.trim();
+      if (!t) {
+        toast("Enter the correct title first");
+        return;
+      }
+      const ty =
+        libraryKind === "audiobook"
+          ? "Audiobook"
+          : libraryKind === "comic"
+            ? "Comic"
+            : "Music";
+      await rematch(r.filepath, t, ty, $("correctArtist")?.value || "");
+    };
+  }
+  $("correctTitle")?.focus();
+  $("correctTitle")?.select();
 }
 function renderInspector(r) {
   const body = $("inspectorBody"),
@@ -1818,6 +1938,7 @@ function renderInspector(r) {
        <button class="btn sm" id="inspWrong">Wrong Match [J]</button>
        <button class="btn sm" id="inspSkip">Skip [K]</button>
        <button class="btn sm" id="inspKeep">Keep Local [L]</button>
+       <button class="btn sm" id="inspCorrect">Correct match…</button>
       </div>`,
     );
     wireInspectorActions(r);
@@ -1843,6 +1964,7 @@ function renderInspector(r) {
      <button class="btn sm danger" id="inspDelete">Delete File</button>
      ${r.user_locked ? '<button class="btn sm" id="inspUnlock">Unlock (allow streaming verdict)</button>' : '<button class="btn sm" id="inspKeep">Lock as Keep Local [L]</button>'}
      <button class="btn sm" id="inspRematch">Rematch</button>
+     <button class="btn sm" id="inspCorrect">Correct match…</button>
      <button class="btn sm" id="inspFolderBtn">Open Folder</button>
      <button class="btn sm" id="inspRecheck">Re-check Now</button>
     </div>`,

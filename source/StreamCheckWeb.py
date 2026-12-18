@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "3.3.0"
+APP_VERSION = "3.4.0"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -3111,7 +3111,24 @@ PROVIDER_GROUPS = {
 def provider_group(name):
     """Canonical provider name grouping ad-tier variants of one service."""
     text = str(name or "").strip()
-    return PROVIDER_GROUPS.get(text.lower(), text)
+    key = text.lower()
+    for suffix in (" standard with ads", " basic with ads",
+                   " free with ads", " with ads"):
+        if key.endswith(suffix):
+            key = key[: -len(suffix)]
+            return PROVIDER_GROUPS.get(key, key.title())
+    return PROVIDER_GROUPS.get(key, text)
+
+
+def _row_streaming_names(row):
+    """Providers this row actually streams on (not rent/buy/store listings)."""
+    names = set(row.get("streaming_names") or [])
+    for key in ("music_providers", "audio_providers",
+                "comic_providers", "providers_list"):
+        for hit in row.get(key) or []:
+            if isinstance(hit, dict) and hit.get("name") and hit.get("status") == "found":
+                names.add(hit["name"])
+    return names
 
 
 def _codec_base(value):
@@ -3148,7 +3165,7 @@ def filtered_rows(kind=None):
     if service != core.ALL_SERVICES:
         wanted = provider_group(service)
         rows = [r for r in rows
-                if wanted in {provider_group(n) for n in r.get("provider_names", [])}]
+                if wanted in {provider_group(n) for n in _row_streaming_names(r)}]
     codec_q = (q.get("codec") or "").strip()
     if codec_q and codec_q.lower() != "all":
         rows = [r for r in rows if _codec_base(r.get("codec")) == codec_q.upper()]
@@ -3190,16 +3207,10 @@ def filtered_rows(kind=None):
 
 
 def all_services(rows=None):
+    """Streaming services present in rows (grouped), for filter dropdowns."""
     names = set()
     for row in (rows if rows is not None else engine.all_results):
-        names.update(row.get("provider_names", []))
-        names.update(row.get("streaming_names", []))
-        names.update(row.get("rent_buy_names", []))
-        for key in ("music_providers", "audio_providers",
-                    "comic_providers", "providers_list"):
-            for hit in row.get(key) or []:
-                if isinstance(hit, dict) and hit.get("name"):
-                    names.add(hit["name"])
+        names.update(_row_streaming_names(row))
     grouped = {provider_group(n) for n in names if n}
     return sorted(grouped)
 
@@ -4232,13 +4243,19 @@ def item_candidates():
     kind = requested_kind()
     path = request.args.get("path", "")
     row = _find_row(kind, path)
+    if row is None and (request.args.get("q") or "").strip() and kind == "video":
+        # Standalone manual search: synthesize a minimal row from the query.
+        row = {"filepath": path, "title": (request.args.get("q") or "").strip(),
+               "type": "TV" if request.args.get("type") == "tv" else "Film",
+               "year": (request.args.get("year") or "").strip(), "tmdb_id": ""}
     if row is None:
         return jsonify({"ok": False, "message": "Row not found."}), 404
     cfg = apply_env_secrets(load_config())
     key = decision_key(row)
     decision = DB.get_decision(kind, key) or {}
     rejected = [str(x) for x in (decision.get("rejected") or [])]
-    cached = DB.get_candidates(kind, path)
+    query = (request.args.get("q") or "").strip()
+    cached = DB.get_candidates(kind, path) if not query else None
     if cached is not None:
         visible = [c for c in cached if str(c.get("id")) not in rejected]
         return jsonify({"candidates": visible, "rejected": rejected, "cached": True,
@@ -4247,19 +4264,27 @@ def item_candidates():
     current_id = ""
     if kind == "video":
         media_type = "tv" if row.get("type") == "TV" else "movie"
+        if request.args.get("type") in ("tv", "movie"):
+            media_type = request.args.get("type")
         region = (cfg.get("region") or "GB").upper()
+        # Manual correction searches use the supplied query/year instead of
+        # the row's current (possibly wrong) title.
+        search_title = query or row.get("title", "")
+        search_year = (request.args.get("year") or "").strip() or (
+            row.get("year") if media_type == "movie" else None)
         try:
             found = engine.search_candidates(
-                cfg.get("api_key", ""), row.get("title", ""), media_type,
-                year=row.get("year") if media_type == "movie" else None, limit=5)
+                cfg.get("api_key", ""), search_title, media_type,
+                year=search_year if media_type == "movie" else None,
+                limit=8 if query else 5)
         except Exception:
             found = []
         current_id = str(row.get("tmdb_id") or "")
         for index, cand in enumerate(found):
             signals = []
-            if normalise_title(cand.get("title", "")) == normalise_title(row.get("title", "")):
+            if normalise_title(cand.get("title", "")) == normalise_title(search_title):
                 signals.append("Title exact")
-            if cand.get("year") and str(cand.get("year")) == str(row.get("year") or ""):
+            if cand.get("year") and str(cand.get("year")) == str(search_year or ""):
                 signals.append(f"Year match ({cand.get('year')})")
             if str(cand.get("id")) == current_id:
                 signals.append("Current match")
@@ -4305,10 +4330,11 @@ def item_candidates():
                 "posterUrl": hit.get("artwork_url", "") or row.get("artwork_url", ""),
             })
     candidates.sort(key=lambda c: c.get("confidence", 0), reverse=True)
-    try:
-        DB.put_candidates(kind, path, candidates)
-    except Exception:
-        pass
+    if not query:
+        try:
+            DB.put_candidates(kind, path, candidates)
+        except Exception:
+            pass
     visible = [c for c in candidates if str(c.get("id")) not in rejected]
     return jsonify({"candidates": visible, "rejected": rejected, "cached": False,
                     "current_id": current_id})
