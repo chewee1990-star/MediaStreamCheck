@@ -1,4 +1,4 @@
-﻿# StreamCheck â€” portable Python backup
+﻿# StreamCheck portable Python backup
 
 This folder contains everything needed to run StreamCheck from Python, without
 touching your main Python installation's settings directory.
@@ -27,7 +27,7 @@ this backup is self-contained. Nothing is written to your normal `%APPDATA%`.
 
 Double-click **`RUN.bat`** and choose:
 
-1. Web UI (browser â€” opens `http://127.0.0.1:8766`)
+1. Web UI (browser opens `http://127.0.0.1:8766`)
 2. Run API tests
 3. Install dependencies
 4. Doctor / versions
@@ -104,17 +104,17 @@ Alternatively install as a package: `py -3.11 -m pip install .` provides the
 
 ### Library types (web UI, Library selector in the sidebar)
 
-- **Films & TV** â€” TMDb availability, Shows with missing-episode checks
-- **Music** â€” MP3/FLAC/OGG/M4A/â€¦ tracks (tags via mutagen, ffprobe and filename
+- **Films & TV** TMDb availability, Shows with missing-episode checks
+- **Music** MP3/FLAC/OGG/M4A/â€¦ tracks (tags via mutagen, ffprobe and filename
   fallbacks) checked against Spotify (needs Client ID/Secret), YouTube Music
   (ytmusicapi, YouTube API key, or a search link), Deezer, Apple Music/iTunes
   and MusicBrainz (ISRC-aware). Albums view with missing-track checks, 30-second
   previews where the provider supplies them.
-- **Audiobooks** â€” one row per book (chapters in a folder are grouped, missing
+- **Audiobooks** one row per book (chapters in a folder are grouped, missing
   chapter numbers flagged). Checks Audible, Spotify audiobooks, Apple Books,
   Kindle/Amazon product pages (via ISBN from Google Books/Open Library) and Kobo.
   Audible/Kindle entries without an ASIN/ISBN are clearly-marked search links.
-- **Comics** â€” CBZ (ComicInfo.xml), CBR, CB7/CBT, PDF and EPUB. Checks
+- **Comics** CBZ (ComicInfo.xml), CBR, CB7/CBT, PDF and EPUB. Checks
   Kindle/comiXology, Google Play Books, Kobo and (optionally) ComicVine.
   Series grouping by title/publisher.
 
@@ -143,16 +143,6 @@ System (top-bar ☾ button cycles). API keys can be exported/imported as JSON
 (Settings → API keys) to carry them between versions/machines. Availability
 "Open" links go to the chosen platform's own search, with a JustWatch row
 for cross-checking.
-
-## Versioning
-
-Current version: **3.3.0**. Whenever changes are made, increment the version
-minor (features) or patch (fixes), updating both `pyproject.toml` and the
-sidebar version label in `source\templates\index.html`. When the version
-increments, also create a snapshot subfolder in the project root named
-`v<version>\` (e.g. `v2.1\`, `v2.1.1\`) containing a copy of the updated project
-(excluding `.git\`, `data\`, caches and previous `v*` snapshots). Snapshot
-folders are local copies and are git-ignored.
 
 
 
