@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.0.1"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -2724,7 +2724,7 @@ def get_adapter(kind):
             validate=_video_validate,
             process=_video_process,
             error_row=_video_error_row,
-            mark_duplicates=lambda rows: engine._mark_duplicates(),
+            mark_duplicates=lambda rows: engine._mark_duplicates(rows),
             store=lambda rows: set_rows_for_kind("video", rows),
             save_cache=_save_video_cache,
             load_cache=_video_load_cache,
@@ -3262,6 +3262,12 @@ def enrich_rows(rows, kind, cfg=None):
         row["decision_key"] = key
         row["user_locked"] = bool(decision.get("locked"))
         row["rejected_candidate_ids"] = list(decision.get("rejected") or [])
+    # Recompute duplicate flags against the current row set so rows loaded
+    # from older caches (flag-less) and post-scan rows are always correct.
+    if kind == "video":
+        engine._mark_duplicates(rows)
+    else:
+        _mark_library_duplicates(rows, kind)
     return rows
 
 
@@ -5670,14 +5676,12 @@ def open_item():
     target, kind = data.get("target", ""), data.get("kind", "url")
     try:
         if kind == "folder" and os.path.exists(target):
-            # Open the containing folder in the file manager, with the file
-            # selected when the target is a file (Windows Explorer /select).
+            # Open the containing folder itself. (Explorer's /select form
+            # proved unreliable with spaces/network paths, silently opening
+            # the default folder instead.)
             abspath = os.path.abspath(target)
             folder = abspath if os.path.isdir(abspath) else os.path.dirname(abspath)
-            if sys.platform == "win32" and os.path.isfile(abspath):
-                subprocess.Popen(["explorer.exe", f"/select,{abspath}"])
-            else:
-                os.startfile(folder)
+            os.startfile(folder)
         elif kind == "file" and os.path.exists(target):
             os.startfile(target)
         elif kind == "url" and target:

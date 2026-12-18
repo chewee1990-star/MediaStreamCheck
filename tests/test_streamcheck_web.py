@@ -1372,24 +1372,47 @@ class WebApiTests(unittest.TestCase):
         finally:
             web.MUSIC_ROWS = old_rows
 
+    def test_75_video_duplicates_grouping(self):
+        def film(path, tmdb, res="1080p", size=100):
+            return {"filepath": path, "matched": "Aliens (1986)",
+                    "title": "Aliens", "year": "1986", "type": "Film",
+                    "tmdb_id": tmdb, "resolution": res, "file_size": size}
+        rows = [
+            film(r"W:\Films\Aliens (1986)\Aliens (1986).avi", 679, "480p", 100),
+            film(r"W:\Films\Aliens2\Aliens (1986).mkv", 679, "1080p", 4000),
+            # Same title+year but a different (wrong) TMDb id: still grouped.
+            film(r"W:\Films\Aliens alt\Aliens (1986).mkv", 999999, "720p", 2000),
+            {"filepath": r"W:\TV\Show\S01E01.mkv", "matched": "Show (2020)",
+             "title": "Show", "year": "2020", "type": "TV", "tmdb_id": 55,
+             "season": 1, "episodes": [1], "resolution": "1080p", "file_size": 100},
+            {"filepath": r"W:\TV\Show\S01E02.mkv", "matched": "Show (2020)",
+             "title": "Show", "year": "2020", "type": "TV", "tmdb_id": 55,
+             "season": 1, "episodes": [2], "resolution": "1080p", "file_size": 100},
+        ]
+        web.engine._mark_duplicates(rows)
+        self.assertTrue(all(r["duplicate"] for r in rows[:3]))
+        self.assertTrue(rows[1]["duplicate_best"])
+        self.assertFalse(rows[3]["duplicate"])
+        self.assertFalse(rows[4]["duplicate"])
+
     def test_68_open_folder_and_analyser_bulk_hooks(self):
         # "folder" opens Explorer with the file selected (Windows).
         target = os.path.join(BASE, "open_me.mp3")
         with open(target, "wb") as fh:
             fh.write(b"x")
         calls = []
-        old_popen = web.subprocess.Popen
-        web.subprocess.Popen = lambda args, **k: calls.append(args)
+        old_startfile = getattr(web.os, "startfile", None)
+        if old_startfile is not None:
+            web.os.startfile = lambda p: calls.append(p)
         try:
             r = self.client.post("/api/open", json={
                 "target": target, "kind": "folder"})
             self.assertTrue(r.get_json()["ok"])
-            if web.sys.platform == "win32":
-                self.assertEqual(calls[0][0], "explorer.exe")
-                self.assertIn("/select,", calls[0][1])
-                self.assertIn(target, calls[0][1])
+            if old_startfile is not None:
+                self.assertEqual(calls, [os.path.dirname(target)])
         finally:
-            web.subprocess.Popen = old_popen
+            if old_startfile is not None:
+                web.os.startfile = old_startfile
         js = open(os.path.join(ROOT, "source", "static", "app.js"),
                   encoding="utf-8").read()
         css = open(os.path.join(ROOT, "source", "static", "app.css"),

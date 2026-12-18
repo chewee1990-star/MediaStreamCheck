@@ -800,16 +800,51 @@ class Engine:
         if not self._closing:
             self._ui_queue.put((func, args))
 
-    def _mark_duplicates(self):
+    def _mark_duplicates(self, rows=None):
+        rows = self.all_results if rows is None else rows
+        # Union-find grouping: rows are duplicates when they share a TMDb ID
+        # OR the same matched title + year (catches mismatched/missing IDs).
+        # TV episodes are distinguished by season/episode so a whole series
+        # is not grouped as duplicates.
+        parent = list(range(len(rows)))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a, b):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        by_id, by_title = {}, {}
+        for i, row in enumerate(rows):
+            ep_sig = ""
+            if row.get("type") == "TV":
+                eps = ",".join(str(e) for e in (row.get("episodes") or []))
+                ep_sig = f"|{row.get('season')}|{eps}"
+            tid = row.get("tmdb_id")
+            if tid:
+                key = (str(tid), row.get("type"), ep_sig)
+                if key in by_id:
+                    union(i, by_id[key])
+                else:
+                    by_id[key] = i
+            title_key = (
+                re.sub(r"[^a-z0-9]+", " ",
+                       (row.get("matched") or row.get("title") or "").lower()).strip(),
+                str(row.get("year") or ""), row.get("type"), ep_sig,
+            )
+            if title_key[0]:
+                if title_key in by_title:
+                    union(i, by_title[title_key])
+                else:
+                    by_title[title_key] = i
         groups = {}
-        for row in self.all_results:
-            key = row.get("tmdb_id")
-            if not key:
-                key = (
-                    (row.get("matched") or row.get("title") or "").strip().lower()
-                    + "|" + str(row.get("year", "") or "")
-                )
-            groups.setdefault(key, []).append(row)
+        for i, row in enumerate(rows):
+            groups.setdefault(find(i), []).append(row)
         for group_rows in groups.values():
             is_dup = len(group_rows) > 1
             for row in group_rows:
