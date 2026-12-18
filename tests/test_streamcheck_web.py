@@ -1430,6 +1430,44 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("queueFilterTimer", js)
         self.assertIn("Enter both the Client ID and Client Secret.", js)
 
+    def test_70_provider_grouping_and_import_primary(self):
+        self.assertEqual(web.provider_group("Netflix Standard with Ads"), "Netflix")
+        self.assertEqual(web.provider_group("Amazon Prime Video with Ads"), "Prime Video")
+        self.assertEqual(web.provider_group("Amazon Prime Video"), "Prime Video")
+        rows = [{"provider_names": ["Netflix", "Netflix Standard with Ads",
+                                     "Amazon Prime Video", "Prime Video"]}]
+        self.assertEqual(web.all_services(rows), ["Netflix", "Prime Video"])
+        row = {"filepath": r"C:\v\Film.mkv", "title": "Film", "matched": "Film",
+               "type": "Film", "streaming_names": ["Netflix Standard with Ads"],
+               "rent_buy_names": [], "on_streaming": True,
+               "match_confidence": 95, "needs_review": False,
+               "providers": "Netflix Standard with Ads"}
+        cfg = {"my_subscriptions": ["Netflix"], "subscriptions_only": True,
+               "review_threshold": 70}
+        self.assertEqual(web.classify_row(row, cfg)["decision"], "safe_to_delete")
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{"filepath": r"C:\m\a.mp3", "title": "A",
+                           "matched": "A", "type": "Music", "file_size": 1}]
+        try:
+            r = self.client.get(
+                "/api/results/export?library=music",
+                headers={"X-Requested-With": "fetch"})
+            self.assertEqual(r.get_json()["primary_library"], "music")
+            payload = {"primary_library": "music",
+                       "libraries": {"music": [
+                           {"filepath": r"C:\m\b.mp3", "title": "B",
+                            "matched": "B", "type": "Music", "file_size": 1}],
+                           "video": []}}
+            r = self.client.post("/api/results/import", json=payload)
+            self.assertEqual(r.get_json()["primary_kind"], "music")
+        finally:
+            web.MUSIC_ROWS = old_rows
+        js = open(os.path.join(ROOT, "source", "static", "app.js"),
+                  encoding="utf-8").read()
+        self.assertIn("analyserVideo", js)
+        self.assertIn("pendingUrlService", js)
+        self.assertIn("providerGroup", js)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -8,6 +8,10 @@ let config = {},
 let themeMode = "Dark",
   knownServices = [],
   knownCodecs = [],
+  pendingUrlService = null,
+  pendingUrlCodec = null,
+  serviceTouched = false,
+  codecTouched = false;
   page = 0,
   totalRows = 0,
   lastState = null,
@@ -1456,8 +1460,28 @@ const PLATFORM_SEARCH = {
 function searchTitle(r) {
   return String(r.matched || r.title || "").replace(/\s*\(\d{4}\)\s*$/, "");
 }
+const PROVIDER_GROUPS_JS = {
+  "netflix standard with ads": "Netflix",
+  "netflix basic with ads": "Netflix",
+  "netflix with ads": "Netflix",
+  "amazon prime video with ads": "Prime Video",
+  "prime video with ads": "Prime Video",
+  "amazon prime video": "Prime Video",
+  "amazon video": "Prime Video",
+  "disney plus": "Disney+",
+  "hbo max": "Max",
+  "apple tv plus": "Apple TV+",
+  "itv hub": "ITVX",
+  "all 4": "Channel 4",
+};
+function providerGroup(name) {
+  const text = String(name || "").trim();
+  return PROVIDER_GROUPS_JS[text.toLowerCase()] || text;
+}
 function platformSearchUrl(name, r) {
-  const fn = PLATFORM_SEARCH[String(name || "").toLowerCase()];
+  const fn =
+    PLATFORM_SEARCH[providerGroup(name).toLowerCase()] ||
+    PLATFORM_SEARCH[String(name || "").toLowerCase()];
   return fn ? fn(encodeURIComponent(searchTitle(r))) : "";
 }
 function justwatchUrl(r) {
@@ -1466,6 +1490,9 @@ function justwatchUrl(r) {
   return `https://www.justwatch.com/${path}/search?q=${encodeURIComponent(searchTitle(r))}`;
 }
 function offersForRow(r) {
+  const groupedSubs = new Set(
+    (config.my_subscriptions || []).map((s) => providerGroup(s)),
+  );
   const hits =
     r.music_providers ||
     r.audio_providers ||
@@ -1483,7 +1510,7 @@ function offersForRow(r) {
         h.url ||
         "",
       priceFormatted: null,
-      isUserSubscribed: (config.my_subscriptions || []).includes(h.name),
+      isUserSubscribed: groupedSubs.has(providerGroup(h.name)),
     }));
   } else {
     offers = [];
@@ -1497,7 +1524,7 @@ function offersForRow(r) {
           r.url ||
           "",
         priceFormatted: null,
-        isUserSubscribed: (config.my_subscriptions || []).includes(n),
+        isUserSubscribed: groupedSubs.has(providerGroup(n)),
       });
     for (const n of r.rent_buy_names || [])
       offers.push({
@@ -1576,7 +1603,11 @@ function verdictText(r) {
   const offers = offersForRow(r);
   const subs = config.my_subscriptions || [];
   const usable = config.subscriptions_only && subs.length
-    ? offers.filter((o) => o.type === "flatrate" && subs.includes(o.provider))
+    ? offers.filter(
+        (o) =>
+          o.type === "flatrate" &&
+          subs.map(providerGroup).includes(providerGroup(o.provider)),
+      )
     : offers.filter((o) => o.type === "flatrate");
   if (r.decision === "safe_to_delete")
     return `Available to stream on ${usable.length} of your subscribed platforms — Safe to Delete (${fmtBytes(r.file_size)} reclaimable)`;
@@ -2364,7 +2395,7 @@ async function loadAnalyserFiles(dim, value, chip) {
        <button class="btn sm danger" id="anaBulkQuarantine" type="button">Quarantine</button>
        <button class="btn sm danger" id="anaBulkDelete" type="button">Delete</button>
      </div>
-     <div id="analyserPlayer" hidden><audio id="analyserAudio" class="player" controls preload="metadata"></audio><p class="muted" id="analyserAudioLabel" style="font-size:11px"></p></div>` +
+     <div id="analyserPlayer" hidden><video id="analyserVideo" class="player" controls preload="metadata" hidden></video><audio id="analyserAudio" class="player" controls preload="metadata" hidden></audio><p class="muted" id="analyserAudioLabel" style="font-size:11px"></p></div>` +
     (d.files.length
       ? `<table><thead><tr><th><input type="checkbox" id="anaCheckAll" aria-label="Select all listed files"></th><th>Title</th><th>Size</th><th>Codec</th><th>Resolution</th><th>Duration</th><th>Bitrate</th><th>Quality</th><th></th></tr></thead><tbody>` +
         d.files
@@ -2469,21 +2500,32 @@ async function loadAnalyserFiles(dim, value, chip) {
 }
 function playAnalyserFile(path, btn) {
   const wrap = $("analyserPlayer"),
-    audio = $("analyserAudio");
-  if (!wrap || !audio) return;
+    audio = $("analyserAudio"),
+    video = $("analyserVideo");
+  if (!wrap || !audio || !video) return;
   const ext = String(path).split(".").pop().toLowerCase();
-  const isVideo = ["mp4", "webm", "mov", "m4v", "mkv", "avi"].includes(ext);
-  if (isVideo) {
-    // Video previews open in the inspector (Review) — inline <audio> can't play them.
+  const lbl = $("analyserAudioLabel");
+  wrap.hidden = false;
+  if (ext === "pdf") {
+    // PDFs preview in the inspector, which embeds a PDF viewer.
     closeUtility();
     drillToQueue("all", path);
     return;
   }
-  wrap.hidden = false;
-  audio.src = "/api/media?path=" + encodeURIComponent(path);
-  const lbl = $("analyserAudioLabel");
-  if (lbl) lbl.textContent = path;
-  audio.play().catch(() => {
+  const isVideo = ["mp4", "webm", "mov", "m4v", "mkv", "avi"].includes(ext);
+  const el = isVideo ? video : audio;
+  const other = isVideo ? audio : video;
+  other.pause();
+  other.hidden = true;
+  el.hidden = false;
+  el.src = "/api/media?path=" + encodeURIComponent(path);
+  if (lbl)
+    lbl.textContent =
+      path +
+      (isVideo && (ext === "mkv" || ext === "avi")
+        ? " — MKV/AVI may not play in-browser; use Review for the inspector player"
+        : "");
+  el.play().catch(() => {
     if (lbl) lbl.textContent = path + " — preview failed to load";
   });
   wrap.scrollIntoView({ block: "nearest" });
@@ -2751,9 +2793,9 @@ function updateCodecOptions(names, replace = false) {
   const sel = $("codecFilter");
   if (!sel) return;
   let cur = sel.value;
-  if (!cur || cur === "All codecs") {
-    const urlCodec = new URLSearchParams(location.search).get("codec");
-    if (urlCodec) cur = urlCodec.toUpperCase();
+  if (pendingUrlCodec && !codecTouched) {
+    cur = pendingUrlCodec.toUpperCase();
+    pendingUrlCodec = null;
   }
   const merged = [
     ...new Set([
@@ -2773,9 +2815,9 @@ function updateServiceOptions(names, replace = false) {
   const sel = $("serviceFilter");
   if (!sel) return;
   let cur = sel.value;
-  if (!cur || cur === "All services") {
-    const urlSvc = new URLSearchParams(location.search).get("service");
-    if (urlSvc) cur = urlSvc;
+  if (pendingUrlService && !serviceTouched) {
+    cur = pendingUrlService;
+    pendingUrlService = null;
   }
   const merged = [
     ...new Set([...(replace ? [] : knownServices || []), ...(names || [])]),
@@ -3214,9 +3256,12 @@ $("importKeysFile").onchange = async (e) => {
 };
 $("exportResultsBtn").onclick = async () => {
   try {
-    const resp = await fetch("/api/results/export", {
-      headers: { "X-Requested-With": "fetch" },
-    });
+    const resp = await fetch(
+      "/api/results/export?library=" + encodeURIComponent(libraryKind),
+      {
+        headers: { "X-Requested-With": "fetch" },
+      },
+    );
     if (!resp.ok) throw new Error(await resp.text());
     const blob = await resp.blob();
     const a = document.createElement("a");
@@ -3246,6 +3291,12 @@ $("importResultsFile").onchange = async (e) => {
     const text = `Imported scan results (${parts.join(", ") || "none"}).`;
     if (msg) msg.textContent = text;
     toast(text);
+    if (r.primary_kind && r.primary_kind !== libraryKind) {
+      libraryKind = r.primary_kind;
+      $("libraryKind").value = libraryKind;
+      applyLibraryKind(false);
+    }
+    showStep(2);
     loadResults();
     refreshRail();
   } catch (err) {
@@ -3338,8 +3389,14 @@ $("search").addEventListener("input", () => {
   window._t = setTimeout(loadResults, 250);
 });
 $("typeFilter").onchange = () => loadResults();
-$("serviceFilter").onchange = () => loadResults();
-$("codecFilter").onchange = () => loadResults();
+$("serviceFilter").onchange = () => {
+  serviceTouched = true;
+  loadResults();
+};
+$("codecFilter").onchange = () => {
+  codecTouched = true;
+  loadResults();
+};
 $("pageSize").onchange = () => loadResults();
 $("notifyDone").addEventListener("change", () => {
   if ($("notifyDone").checked && "Notification" in window)
@@ -3483,11 +3540,8 @@ $("libraryKind").addEventListener("change", async () => {
         ? 2
         : 1,
     );
-  if (
-    urlp.get("service") &&
-    [...$("serviceFilter").options].some((o) => o.value === urlp.get("service"))
-  )
-    $("serviceFilter").value = urlp.get("service");
+  pendingUrlService = urlp.get("service");
+  pendingUrlCodec = urlp.get("codec");
   const count = (s.counts && s.counts[libraryKind]) || s.results || 0;
   if (count) loadResults();
   if (

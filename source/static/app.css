@@ -629,10 +629,65 @@ body[data-step="1"] #sidebar {
 }
 body[data-step="1"] #sidebarCards {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(330px, 100%), 1fr));
   gap: 14px;
   align-items: start;
   padding: 16px;
+}
+@media (max-width: 1350px) {
+  body[data-step="1"] #sidebarCards {
+    grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  }
+}
+@media (max-width: 820px) {
+  body[data-step="1"] #sidebarCards {
+    grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+    gap: 10px;
+    padding: 12px;
+  }
+}
+/* Short viewports: compact cards so Step 1 fits without scrolling */
+@media (max-height: 850px) {
+  body[data-step="1"] #sidebarCards {
+    gap: 10px;
+    padding: 10px;
+  }
+  body[data-step="1"] .card {
+    padding: 8px 10px;
+    margin-bottom: 0;
+  }
+  body[data-step="1"] .card h2 {
+    font-size: 14px;
+    margin: 0 0 4px;
+  }
+  body[data-step="1"] .card .row {
+    margin: 3px 0;
+  }
+  body[data-step="1"] .card .check {
+    margin: 2px 0;
+    font-size: 12px;
+  }
+  body[data-step="1"] .card p {
+    margin: 3px 0;
+  }
+  body[data-step="1"] .scan-stages li {
+    margin: 2px 0;
+  }
+  body[data-step="1"] .card .muted {
+    font-size: 11px;
+    line-height: 1.35;
+  }
+  body[data-step="1"] input,
+  body[data-step="1"] select {
+    padding: 5px 6px;
+  }
+  body[data-step="1"] .btn.sm {
+    padding: 4px 8px;
+  }
+  body[data-step="1"] .scan-counters {
+    margin: 4px 0;
+    gap: 10px;
+  }
 }
 body[data-step="1"] #sidebarCards .card {
   margin-bottom: 0;

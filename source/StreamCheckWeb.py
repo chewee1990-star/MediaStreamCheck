@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "3.2.4"
+APP_VERSION = "3.3.0"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -3048,7 +3048,9 @@ def classify_row(row, cfg, decision=None):
         rent_buy = list(row.get("rent_buy_names") or [])
         subs = [str(s) for s in (cfg.get("my_subscriptions") or [])]
         subs_only = bool(cfg.get("subscriptions_only")) and bool(subs)
-        usable = [n for n in streaming if n in subs] if subs_only else streaming
+        grouped_subs = {provider_group(s) for s in subs}
+        usable = ([n for n in streaming if provider_group(n) in grouped_subs]
+                  if subs_only else streaming)
         if usable:
             bucket = "safe_to_delete"
         elif rent_buy:
@@ -3089,6 +3091,29 @@ def enrich_rows(rows, kind, cfg=None):
     return rows
 
 
+PROVIDER_GROUPS = {
+    "netflix standard with ads": "Netflix",
+    "netflix basic with ads": "Netflix",
+    "netflix with ads": "Netflix",
+    "amazon prime video with ads": "Prime Video",
+    "prime video with ads": "Prime Video",
+    "amazon prime video": "Prime Video",
+    "amazon video": "Prime Video",
+    "prime video": "Prime Video",
+    "disney plus": "Disney+",
+    "hbo max": "Max",
+    "apple tv plus": "Apple TV+",
+    "itv hub": "ITVX",
+    "all 4": "Channel 4",
+}
+
+
+def provider_group(name):
+    """Canonical provider name grouping ad-tier variants of one service."""
+    text = str(name or "").strip()
+    return PROVIDER_GROUPS.get(text.lower(), text)
+
+
 def _codec_base(value):
     """Codec label without embedded bitrate ('MP3 192 kbps' -> 'MP3')."""
     return re.sub(r"\s+\d+\s*kbps$", "", str(value or "").strip(),
@@ -3121,7 +3146,9 @@ def filtered_rows(kind=None):
     if kind != core.ALL_TYPES:
         rows = [r for r in rows if r.get("type") == kind]
     if service != core.ALL_SERVICES:
-        rows = [r for r in rows if service in r.get("provider_names", [])]
+        wanted = provider_group(service)
+        rows = [r for r in rows
+                if wanted in {provider_group(n) for n in r.get("provider_names", [])}]
     codec_q = (q.get("codec") or "").strip()
     if codec_q and codec_q.lower() != "all":
         rows = [r for r in rows if _codec_base(r.get("codec")) == codec_q.upper()]
@@ -3173,7 +3200,8 @@ def all_services(rows=None):
             for hit in row.get(key) or []:
                 if isinstance(hit, dict) and hit.get("name"):
                     names.add(hit["name"])
-    return sorted(n for n in names if n)
+    grouped = {provider_group(n) for n in names if n}
+    return sorted(grouped)
 
 
 def grouped_data(kind, cfg=None):
@@ -3665,7 +3693,11 @@ def export_scan_results():
     for kind in LIBRARY_KINDS:
         libraries[kind] = enrich_rows(list(rows_for_kind(kind)), kind, cfg)
     decisions = {kind: DB.load_decisions(kind) for kind in LIBRARY_KINDS}
+    primary = request.args.get("library")
+    if primary not in LIBRARY_KINDS:
+        primary = max(libraries, key=lambda k: len(libraries[k])) if libraries else "video"
     payload = {"app": "StreamCheck", "version": APP_VERSION,
+               "primary_library": primary,
                "exported_at": datetime.now().isoformat(timespec="seconds"),
                "libraries": libraries, "decisions": decisions}
     return Response(
@@ -3718,7 +3750,10 @@ def import_scan_results():
                     if isinstance(decision, dict):
                         DB.put_decision(kind, str(key), decision)
     publish_state()
-    return jsonify({"ok": True, "counts": counts})
+    primary_kind = data.get("primary_library")
+    if primary_kind not in counts or not counts.get(primary_kind):
+        primary_kind = max(counts, key=lambda k: counts[k]) if any(counts.values()) else None
+    return jsonify({"ok": True, "counts": counts, "primary_kind": primary_kind})
 
 
 @app.route("/api/install/ytmusicapi", methods=["POST"])
@@ -4263,7 +4298,8 @@ def item_candidates():
                 + ([f"Runtime {row['runtime']}m (local)"] if row.get("runtime") and hit.get("name") == (row.get("streaming_names") or [""])[0] else []),
                 "offers": [{
                     "provider": hit.get("name", ""), "type": "flatrate",
-                    "isUserSubscribed": hit.get("name") in (cfg.get("my_subscriptions") or []),
+                    "isUserSubscribed": provider_group(hit.get("name")) in {
+                        provider_group(s) for s in (cfg.get("my_subscriptions") or [])},
                     "priceFormatted": None, "url": hit.get("url", ""),
                 }],
                 "posterUrl": hit.get("artwork_url", "") or row.get("artwork_url", ""),
