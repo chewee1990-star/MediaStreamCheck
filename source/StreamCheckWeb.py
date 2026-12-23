@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "4.0.3"
+APP_VERSION = "4.0.4"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -4727,7 +4727,7 @@ def delete_files():
                         "bytes": total_bytes,
                         "items": [{"path": i["path"], "bytes": i["bytes"]}
                                   for i in items]})
-    deleted, failed = 0, 0
+    deleted, failed, freed = 0, 0, 0
     for item in items:
         path, kind = item["path"], item["kind"]
         _k, row = _find_row_any(path)
@@ -4741,7 +4741,7 @@ def delete_files():
             failed += 1
             continue
         deleted += 1
-        item["bytes"] = item["bytes"]
+        freed += item["bytes"]
         try:
             DB.delete_item(kind, path)
             DB.delete_decision(kind, decision_key(row))
@@ -4754,7 +4754,7 @@ def delete_files():
     if deleted:
         publish_state()
     return jsonify({"ok": True, "dry_run": False, "count": deleted,
-                    "failed": failed, "bytes": total_bytes})
+                    "failed": failed, "bytes": freed})
 
 
 @app.route("/api/quarantine", methods=["POST"])
@@ -4786,7 +4786,11 @@ def quarantine():
         while os.path.exists(dest):
             counter += 1
             dest = f"{base_dest}.{counter}"
-        _shutil.move(src, dest)
+        try:
+            _shutil.move(src, dest)
+        except OSError as exc:
+            add_error(f"Quarantine failed for {os.path.basename(src)}: {exc}")
+            continue
         # Remove the row/cache/decision so the library reflects the move;
         # undo restores all of it from the action detail snapshot.
         kind_found, row_found = _find_row_any(src)
@@ -4827,8 +4831,15 @@ def quarantine_undo():
     for move in detail.get("moves", []):
         src, dst = move.get("dst", ""), move.get("src", "")
         if src and dst and os.path.exists(src):
+            if os.path.exists(dst):
+                add_error(f"Undo skipped, original path is occupied: {os.path.basename(dst)}")
+                continue
             os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
-            _shutil.move(src, dst)
+            try:
+                _shutil.move(src, dst)
+            except OSError as exc:
+                add_error(f"Undo failed for {os.path.basename(dst)}: {exc}")
+                continue
             restored += 1
             # Restore the library row/cache/decision removed at quarantine.
             kind_found, row_data = move.get("kind"), move.get("row")

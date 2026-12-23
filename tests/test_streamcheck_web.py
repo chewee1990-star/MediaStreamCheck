@@ -1512,6 +1512,27 @@ class WebApiTests(unittest.TestCase):
         self.assertIn('value="play_count:-1"', tpl)
         self.assertIn("deleteSmartBtn", js)
 
+    def test_79_undo_skips_occupied_original_path(self):
+        target = os.path.join(BASE, "occupied.mp3")
+        with open(target, "wb") as fh:
+            fh.write(b"abc")
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{"filepath": target, "title": "O", "matched": "O",
+                           "type": "Music", "file_size": 3}]
+        try:
+            data = self.client.post("/api/quarantine", json={
+                "paths": [target], "confirm": True}).get_json()
+            with open(target, "wb") as fh:
+                fh.write(b"new file")
+            r = self.client.post("/api/quarantine/undo", json={
+                "action_id": data["action_id"]})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.get_json()["restored"], 0)
+            with open(target, "rb") as fh:
+                self.assertEqual(fh.read(), b"new file")
+        finally:
+            web.MUSIC_ROWS = old_rows
+
     def test_77_quarantine_row_removal_and_zero_byte(self):
         # Zero-byte files classify as errors, never Safe to Delete.
         row = {"filepath": r"C:\m\empty.mp3", "title": "Empty",
