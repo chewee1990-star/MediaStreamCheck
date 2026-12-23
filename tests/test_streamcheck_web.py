@@ -1491,6 +1491,39 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("pendingUrlService", js)
         self.assertIn("providerGroup", js)
 
+    def test_77_quarantine_row_removal_and_zero_byte(self):
+        # Zero-byte files classify as errors, never Safe to Delete.
+        row = {"filepath": r"C:\m\empty.mp3", "title": "Empty",
+               "matched": "Empty", "type": "Music", "file_size": 0,
+               "streaming_names": ["Spotify"], "providers": "Spotify",
+               "match_confidence": 100, "needs_review": False}
+        self.assertEqual(web.classify_row(row, {})["decision"], "error")
+        # Quarantine removes the row; undo restores file + row.
+        target = os.path.join(BASE, "quar_me.mp3")
+        with open(target, "wb") as fh:
+            fh.write(b"1234567890")
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{"filepath": target, "title": "Q", "matched": "Q",
+                           "type": "Music", "file_size": 10, "codec": "MP3",
+                           "streaming_names": ["Spotify"],
+                           "provider_names": ["Spotify"]}]
+        web.MUSIC_CACHE[target] = {"row": dict(web.MUSIC_ROWS[0])}
+        try:
+            r = self.client.post("/api/quarantine", json={
+                "paths": [target], "confirm": True})
+            data = r.get_json()
+            self.assertEqual(data["count"], 1)
+            self.assertFalse(os.path.exists(target))
+            self.assertEqual(web.MUSIC_ROWS, [])
+            r = self.client.post("/api/quarantine/undo", json={
+                "action_id": data["action_id"]})
+            self.assertEqual(r.get_json()["restored"], 1)
+            self.assertTrue(os.path.exists(target))
+            self.assertEqual(len(web.MUSIC_ROWS), 1)
+        finally:
+            web.MUSIC_ROWS = old_rows
+            web.MUSIC_CACHE.pop(target, None)
+
     def test_76_audit_cache_and_watch_gating(self):
         # Orphan cache: force-compute finds missing, cached read is instant.
         present = os.path.join(BASE, "present.mp3")

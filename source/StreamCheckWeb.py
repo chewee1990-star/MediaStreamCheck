@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "4.0.1"
+APP_VERSION = "4.0.2"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -3031,7 +3031,8 @@ def decision_key(row):
 
 def _row_is_error(row):
     providers = str(row.get("providers") or "")
-    return bool(row.get("scan_error")) or providers.startswith(
+    # Zero-byte scanned files are damaged downloads, never Safe to Delete.
+    return bool(row.get("scan_error")) or row.get("file_size") == 0 or providers.startswith(
         ("Error", "TMDb error", "Network error"))
 
 
@@ -4786,9 +4787,24 @@ def quarantine():
             counter += 1
             dest = f"{base_dest}.{counter}"
         _shutil.move(src, dest)
-        moves.append({"src": src, "dst": dest, "bytes": item["bytes"]})
+        # Remove the row/cache/decision so the library reflects the move;
+        # undo restores all of it from the action detail snapshot.
+        kind_found, row_found = _find_row_any(src)
+        entry = cache_for_kind(kind_found).pop(src, None) if kind_found else None
+        decision = None
+        if row_found is not None:
+            decision = DB.get_decision(kind_found, decision_key(row_found))
+            rows_list = rows_for_kind(kind_found)
+            if row_found in rows_list:
+                rows_list.remove(row_found)
+            DB.delete_item(kind_found, src)
+            DB.delete_decision(kind_found, decision_key(row_found))
+        moves.append({"src": src, "dst": dest, "bytes": item["bytes"],
+                      "kind": kind_found, "row": row_found, "entry": entry,
+                      "decision": decision})
     action_id = DB.log_action("quarantine", {
         "moves": moves, "bytes": sum(m["bytes"] for m in moves), "undone": False})
+    publish_state()
     return jsonify({"ok": True, "dry_run": False, "count": len(moves),
                     "bytes": sum(m["bytes"] for m in moves),
                     "action_id": action_id, "items": moves})
@@ -4814,8 +4830,24 @@ def quarantine_undo():
             os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
             _shutil.move(src, dst)
             restored += 1
+            # Restore the library row/cache/decision removed at quarantine.
+            kind_found, row_data = move.get("kind"), move.get("row")
+            if kind_found in LIBRARY_KINDS and isinstance(row_data, dict):
+                rows_list = rows_for_kind(kind_found)
+                if not any(r.get("filepath") == dst for r in rows_list):
+                    rows_list.append(row_data)
+                entry = move.get("entry") or {"row": row_data}
+                cache_for_kind(kind_found)[dst] = entry
+                DB.put_item(kind_found, dst, entry)
+                if isinstance(move.get("decision"), dict):
+                    DB.put_decision(kind_found, decision_key(row_data), move["decision"])
+                if kind_found == "video":
+                    engine._mark_duplicates(rows_list)
+                else:
+                    _mark_library_duplicates(rows_list, kind_found)
     detail["undone"] = True
     DB.update_action(action_id, detail)
+    publish_state()
     return jsonify({"ok": True, "restored": restored})
 
 
