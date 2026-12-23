@@ -94,7 +94,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "4.0.2"
+APP_VERSION = "4.0.3"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -3418,10 +3418,10 @@ def filtered_rows(kind=None):
         "matched", "title", "type", "providers", "resolution", "codec", "change",
         "artist", "album", "author", "series", "publisher", "filepath",
         "duration_sec", "page_count", "year", "file_size", "first_seen",
-        "match_confidence", "decision",
+        "match_confidence", "decision", "play_count",
     }
     if sort_key in allowed_sorts:
-        numeric = sort_key in ("duration_sec", "page_count", "year", "file_size", "match_confidence")
+        numeric = sort_key in ("duration_sec", "page_count", "year", "file_size", "match_confidence", "play_count")
 
         def _sort_value(row):
             value = row.get(sort_key)

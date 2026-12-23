@@ -612,7 +612,7 @@
                 ><span class="rail-label">Shortcuts</span>
               </button>
               <span class="muted rail-label" id="appVersion"
-                >StreamCheck v4.0.2</span
+                >StreamCheck v4.0.3</span
               >
             </div>
           </nav>
@@ -637,6 +637,7 @@
                 <option value="file_size:-1">Largest size</option>
                 <option value="first_seen:-1">Recently added</option>
                 <option value="decision:1">Status</option>
+                <option value="play_count:-1">Most played</option>
               </select>
               <div class="density" role="group" aria-label="View density">
                 <button class="chip active" id="densityGrouped" type="button">
@@ -675,6 +676,9 @@
               </select>
               <button class="btn sm ghost" id="saveSmartBtn" type="button">
                 Save filter
+              </button>
+              <button class="btn sm ghost" id="deleteSmartBtn" type="button" title="Delete the selected smart collection">
+                ✕
               </button>
             </div>
             <div id="bulkBar" class="bulkbar" hidden>

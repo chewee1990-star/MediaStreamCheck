@@ -1262,6 +1262,19 @@ function bindQueueUI() {
     if (e.target.value !== "") applySmartCollection(parseInt(e.target.value));
   };
   $("saveSmartBtn").onclick = () => saveSmartCollection();
+  $("deleteSmartBtn").onclick = async () => {
+    const sel = $("smartSelect");
+    if (!sel || sel.value === "") {
+      toast("Choose a smart collection first");
+      return;
+    }
+    const idx = parseInt(sel.value);
+    const [removed] = (config.smart_collections || []).splice(idx, 1);
+    await saveConfig();
+    buildSmartOptions();
+    sel.value = "";
+    toast("Deleted smart collection: " + (removed?.name || ""));
+  };
   $("sortSelect").onchange = (e) => {
     const [k, d] = e.target.value.split(":");
     sortKey = k;

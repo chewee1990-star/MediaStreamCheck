@@ -1491,6 +1491,27 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("pendingUrlService", js)
         self.assertIn("providerGroup", js)
 
+    def test_78_play_count_sort_and_smart_delete_hook(self):
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [
+            {"filepath": r"C:\m\1.mp3", "title": "Low", "matched": "Low",
+             "type": "Music", "file_size": 1, "play_count": 1},
+            {"filepath": r"C:\m\2.mp3", "title": "High", "matched": "High",
+             "type": "Music", "file_size": 1, "play_count": 42},
+        ]
+        try:
+            rows = self.client.get(
+                "/api/results?library=music&sort=play_count&dir=-1").get_json()
+            self.assertEqual(rows[0]["title"], "High")
+        finally:
+            web.MUSIC_ROWS = old_rows
+        tpl = open(os.path.join(ROOT, "source", "templates", "index.html"),
+                   encoding="utf-8").read()
+        js = open(os.path.join(ROOT, "source", "static", "app.js"),
+                  encoding="utf-8").read()
+        self.assertIn('value="play_count:-1"', tpl)
+        self.assertIn("deleteSmartBtn", js)
+
     def test_77_quarantine_row_removal_and_zero_byte(self):
         # Zero-byte files classify as errors, never Safe to Delete.
         row = {"filepath": r"C:\m\empty.mp3", "title": "Empty",
