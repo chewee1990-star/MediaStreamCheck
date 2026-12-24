@@ -10,6 +10,7 @@
     />
     <title>StreamCheck — Web</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}" />
+    <link rel="stylesheet" href="{{ url_for('static', filename='features.css') }}" />
   </head>
   <body data-step="2">
     <a class="skip" href="#queueList">Skip to results</a>
@@ -374,6 +375,36 @@
               </div>
               <p class="muted" id="keysMsg" style="font-size: 11px"></p>
             </div>
+            <div class="card" id="historyCard">
+              <h2>Play history</h2>
+              <div class="row">
+                <label>Last.fm username</label><input id="lastfmUser" type="text" />
+              </div>
+              <div class="row">
+                <label>Last.fm API key</label
+                ><input id="lastfmKey" type="password" placeholder="optional" />
+              </div>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap">
+                <button class="btn sm" id="lastfmSyncBtn" type="button">
+                  Sync Last.fm
+                </button>
+                <button class="btn sm" id="serverSyncBtn" type="button">
+                  Sync Plex/Jellyfin play history
+                </button>
+              </div>
+              <div class="row">
+                <label>Import source</label
+                ><select id="histSource">
+                  <option value="letterboxd">Letterboxd watched.csv</option>
+                  <option value="trakt">Trakt history JSON</option>
+                </select>
+              </div>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
+                <input id="histFile" type="file" accept=".csv,.json,text/csv,application/json" />
+                <button class="btn sm" id="histImportBtn" type="button">Import</button>
+              </div>
+              <p class="muted" id="histSummary" style="font-size: 11px"></p>
+            </div>
             <div class="card">
               <h2>Scanning</h2>
               <div class="row">
@@ -419,6 +450,10 @@
               <label class="check"
                 ><input type="checkbox" id="notifyDone" /> Notify when a scan
                 finishes</label
+              >
+              <label class="check"
+                ><input type="checkbox" id="scheduleVerify" /> Also run integrity
+                check at scheduled time</label
               >
               <div class="row">
                 <label>Upgrade min res</label
@@ -591,6 +626,18 @@
                 <span class="rail-icon" aria-hidden="true">☰</span
                 ><span class="rail-label">Errors log</span>
               </button>
+              <button class="rail-item" id="cleanupBtn" type="button">
+                <span class="rail-icon" aria-hidden="true">🧹</span
+                ><span class="rail-label">Cleanup</span>
+              </button>
+              <button class="rail-item" id="completenessBtn" type="button">
+                <span class="rail-icon" aria-hidden="true">☑</span
+                ><span class="rail-label">Completeness</span>
+              </button>
+              <button class="rail-item" id="diskBtn" type="button">
+                <span class="rail-icon" aria-hidden="true">▦</span
+                ><span class="rail-label">Disk usage</span>
+              </button>
             </div>
             <div class="rail-foot">
               <label class="rail-label" for="regionRail">Region</label>
@@ -612,15 +659,25 @@
                 ><span class="rail-label">Shortcuts</span>
               </button>
               <span class="muted rail-label" id="appVersion"
-                >StreamCheck v4.0.4</span
+                >StreamCheck v4.1.0</span
               >
             </div>
           </nav>
           <section id="queuePane">
+            <div id="heldBanner" class="held-banner" role="alert" hidden>
+              <strong id="heldTitle"></strong>
+              <span id="heldMsg"></span>
+              <span id="heldHint" class="muted"></span>
+              <button class="btn sm ghost" id="heldDismiss" type="button">Dismiss</button>
+            </div>
             <div class="queue-head">
               <div class="queue-titlebox">
                 <h2 id="queueTitle">All Media</h2>
                 <div class="muted" id="queueSub">0 items</div>
+                <div id="reviewProgress" hidden>
+                  <span id="reviewProgressText" class="muted"></span>
+                  <div class="feat-progress"><div id="reviewProgressBar"></div></div>
+                </div>
               </div>
               <input
                 id="queueFilter"
@@ -694,7 +751,9 @@
               ><button class="btn sm danger" id="bulkQuarantineBtn" type="button">
                 Quarantine</button
               ><button class="btn sm danger" id="bulkDeleteBtn" type="button">
-                Delete
+                Delete</button
+              ><button class="btn sm" id="bulkArchiveBtn" type="button">
+                Archive selected…
               </button>
             </div>
             <div class="progress"><div id="progressBar"></div></div>
@@ -771,5 +830,6 @@
     <div class="overlay" id="overlay"><div class="modal" id="modal"></div></div>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script src="{{ url_for('static', filename='app.js') }}"></script>
+    <script src="{{ url_for('static', filename='features.js') }}"></script>
   </body>
 </html>

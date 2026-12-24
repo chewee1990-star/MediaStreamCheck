@@ -44,6 +44,7 @@ from flask import (
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import streamcheck_core as core  # noqa: E402
 from streamcheck_db import Storage  # noqa: E402
+import streamcheck_tools as tools  # noqa: E402
 from streamcheck_metadata import (  # noqa: E402
     _parse_year, chapter_gaps, group_audiobooks, normalise_title,
     parse_comic_filename, read_audio_metadata, read_comic_metadata,
@@ -94,7 +95,7 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_YTMUSICAPI = False
 
-APP_VERSION = "4.0.4"
+APP_VERSION = "4.1.0"
 PORT = int(os.environ.get("STREAMCHECK_PORT", 8766))
 HOST = os.environ.get("STREAMCHECK_HOST", "127.0.0.1")
 TOKEN = os.environ.get("STREAMCHECK_TOKEN", "")
@@ -193,6 +194,7 @@ ENV_SECRETS = {
     "comicvine_key": "STREAMCHECK_COMICVINE_KEY",
     "omdb_key": "STREAMCHECK_OMDB_KEY",
     "opensubtitles_key": "STREAMCHECK_OPENSUBTITLES_KEY",
+    "lastfm_api_key": "STREAMCHECK_LASTFM_KEY",
 }
 
 
@@ -266,6 +268,10 @@ class Settings:
     schedule_time: str = "03:00"
     schedule_library: str = "video"
     notify_done: bool = False
+    schedule_verify: bool = False
+    lastfm_user: str = ""
+    lastfm_api_key: str = field(default="", repr=False)
+    quarantine_retention_days: int = 30
 
     def __post_init__(self):
         def clamp(value, default, lo, hi):
@@ -275,6 +281,8 @@ class Settings:
                 return default
 
         self.workers = clamp(self.workers, 4, 1, 16)
+        self.quarantine_retention_days = clamp(self.quarantine_retention_days, 30, 1, 3650)
+        self.lastfm_user = str(self.lastfm_user or "").strip()
         # Multi-root folders: accept "a;b" in the legacy single field too.
         if not self.folders and self.folder and ";" in str(self.folder):
             self.folders = [p.strip() for p in str(self.folder).split(";") if p.strip()]
@@ -317,7 +325,7 @@ class Settings:
                      "check_google_books", "check_kindle", "check_kobo",
                      "check_kindle_comics", "check_google_play_books",
                      "check_kobo_comics", "short_circuit_isrc",
-                     "schedule_enabled", "notify_done"):
+                     "schedule_enabled", "notify_done", "schedule_verify"):
             setattr(self, name, core._as_bool(getattr(self, name), bool(getattr(self, name))))
 
     @classmethod
@@ -398,9 +406,12 @@ STATE = {
     "scanning": False, "paused": False, "current": 0, "total": 0,
     "filename": "", "message": "Ready", "started": None, "finished": None,
     "results": 0, "services": [], "errors": [], "source": "Folder",
-    "library_kind": "video", "stage": "",
+    "library_kind": "video", "stage": "", "held": None,
     "counts": {"video": 0, "music": 0, "audiobook": 0, "comic": 0},
 }
+
+SHRINK_MIN_ROWS = 20
+SHRINK_RATIO = 0.8
 
 # --- Music / audiobook / comic libraries (separate from the video cache) ---
 AUDIO_EXTENSIONS = {
@@ -461,6 +472,7 @@ def set_rows_for_kind(kind, rows):
         COMIC_ROWS = rows
     else:
         engine.all_results = rows
+    _apply_history_to_rows(kind, rows)
     with STATE_LOCK:
         STATE.setdefault("counts", {}).update({
             "video": len(engine.all_results), "music": len(MUSIC_ROWS),
@@ -2789,6 +2801,16 @@ def scan_pipeline(adapter, cfg):
             STATE["message"] = "Collecting files…"
         publish_state()
         files = adapter.collect(cfg)
+        held = _scan_hold_reason(kind, cfg, files)
+        if held:
+            with STATE_LOCK:
+                STATE["held"] = held
+                STATE["message"] = held["message"]
+                STATE["stage"] = ""
+            publish_state()
+            return
+        with STATE_LOCK:
+            STATE["held"] = None
         _reconcile_moved_files(kind, files)
         with STATE_LOCK:
             STATE["stage"] = "prepare"
@@ -2933,6 +2955,21 @@ def should_run_schedule(cfg, now=None, last_date=None):
     return last != now.date().isoformat()
 
 
+def should_run_verify(cfg, now=None, last_date=None):
+    """Daily integrity check at the scheduled time (needs scheduling enabled)."""
+    if not cfg.get("schedule_enabled") or not cfg.get("schedule_verify"):
+        return False
+    now = now or datetime.now()
+    try:
+        hh, mm = (int(part) for part in str(cfg.get("schedule_time") or "03:00").split(":"))
+    except (TypeError, ValueError):
+        return False
+    if (now.hour, now.minute) != (hh, mm):
+        return False
+    last = _SCHEDULER_STATE.get("verify_date") if last_date is None else last_date
+    return last != now.date().isoformat()
+
+
 def next_schedule(cfg, now=None):
     if not cfg.get("schedule_enabled"):
         return ""
@@ -2952,6 +2989,14 @@ def _scheduler_loop():
         time.sleep(20)
         try:
             cfg = apply_env_secrets(load_config())
+            if should_run_verify(cfg):
+                _SCHEDULER_STATE["verify_date"] = datetime.now().date().isoformat()
+                verify_kind = cfg.get("schedule_library") or cfg.get("library_kind") or "video"
+                if verify_kind == "comic" or shutil_which("ffprobe"):
+                    job = _new_job("verify", verify_kind, len(rows_for_kind(verify_kind)))
+                    logger.info("Scheduled integrity check for %s starting", verify_kind)
+                    threading.Thread(target=_run_job, args=(job,), daemon=True,
+                                     name="streamcheck-scheduled-verify").start()
             if should_run_schedule(cfg):
                 with STATE_LOCK:
                     scanning = bool(STATE.get("scanning"))
@@ -3041,6 +3086,31 @@ def _library_roots(cfg):
     if not roots and cfg.get("folder"):
         roots = [p.strip() for p in str(cfg["folder"]).split(";") if p.strip()]
     return roots
+
+
+def _scan_hold_reason(kind, cfg, files):
+    """Stop a scan before it replaces the library when a drive is offline or
+    the scan found far fewer files than the library holds."""
+    if cfg.get("source", "Folder") == "Folder":
+        missing = [root for root in _library_roots(cfg) if not os.path.isdir(root)]
+        if missing:
+            return {
+                "reason": "root", "found": len(files),
+                "previous": len(rows_for_kind(kind)),
+                "message": ("Not connected: " + "; ".join(missing)
+                            + ". Scan stopped and the previous library was kept. "
+                            "Reconnect the drive and scan again."),
+            }
+    previous = len(rows_for_kind(kind))
+    if (not cfg.get("accept_shrink") and previous >= SHRINK_MIN_ROWS
+            and len(files) < previous * SHRINK_RATIO):
+        return {
+            "reason": "shrink", "found": len(files), "previous": previous,
+            "message": (f"Scan found {len(files)} file(s) but the library holds "
+                        f"{previous}. Previous results were kept. Scan again and "
+                        "accept the smaller library if the drop is intended."),
+        }
+    return None
 
 
 def _reconcile_moved_files(kind, collected):
@@ -3630,6 +3700,7 @@ def health_data(kind="video"):
         "res_label": res_label, "codec_label": codec_label, "cert_label": cert_label,
         "cache_age": age, "cache_entries": cache_entries,
         "cache_version": cache_version,
+        "quarantine": tools.quarantine_status(_quarantine_root(), _retention_days()),
     }
 
 
@@ -3856,7 +3927,7 @@ def test_comicvine_credentials():
 CREDENTIAL_KEYS = [
     "api_key", "spotify_client_id", "spotify_client_secret",
     "youtube_api_key", "trakt_client_id", "comicvine_key", "omdb_key",
-    "opensubtitles_key", "thetvdb_key",
+    "opensubtitles_key", "thetvdb_key", "lastfm_api_key",
 ]
 SERVER_TOKEN_KEYS = ("plex_token", "jellyfin_token")
 
@@ -5507,6 +5578,16 @@ def _run_job(job):
             job["message"] = (f"Verified {sum(counts.values())} file(s): "
                               f"{counts.get('ok', 0)} ok, {counts.get('corrupt', 0)} corrupt, "
                               f"{counts.get('missing', 0)} missing, {counts.get('empty', 0)} empty")
+        elif job["type"] == "identical":
+            _run_identical_job(job, kind)
+        elif job["type"] == "leftovers":
+            _run_leftovers_job(job)
+        elif job["type"] == "franchises":
+            _run_franchise_job(job)
+        elif job["type"] == "lastfm":
+            _run_lastfm_job(job)
+        elif job["type"] == "server-history":
+            _run_server_history_job(job)
         elif job["type"] == "wanted-check":
             items = DB.list_wanted(kind if kind in LIBRARY_KINDS else None)
             job["total"] = len(items)
@@ -5536,7 +5617,8 @@ def jobs_endpoint():
     kind = data.get("library") if data.get("library") in LIBRARY_KINDS else requested_kind()
     if job_type == "wanted-check" and data.get("library") == "all":
         kind = "all"
-    if job_type not in ("probe", "verify", "wanted-check"):
+    if job_type not in ("probe", "verify", "wanted-check", "identical", "leftovers",
+                        "franchises", "lastfm", "server-history"):
         return jsonify({"ok": False, "message": "Unknown job type."}), 400
     if job_type in ("probe", "verify") and not shutil_which("ffprobe") \
             and not (job_type == "verify" and kind == "comic"):
@@ -5781,6 +5863,784 @@ def shows():
 @app.route("/api/health")
 def health():
     return jsonify(health_data(requested_kind()))
+
+
+# ---------------------------------------------------------------------------
+# v4.1: server play data, watch/listen history, cleanup actions, gaps, disk use
+# ---------------------------------------------------------------------------
+MB_HEADERS = {"User-Agent": "StreamCheck/4.1 (local media checker)"}
+COVER_FILE_NAMES = ("folder.jpg", "folder.png", "cover.jpg", "cover.png",
+                    "front.jpg", "front.png")
+TV_TYPES = ("tv", "tv show", "show", "series", "episode")
+_TIDY_CACHE = {"at": 0.0, "library": "", "data": None}
+_MB_LAST_CALL = {"at": 0.0}
+
+
+def _epoch_iso(value):
+    try:
+        return datetime.fromtimestamp(int(value)).isoformat(timespec="seconds")
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
+def _is_tv_row(row):
+    return (str(row.get("type") or "").lower() in TV_TYPES
+            or (row.get("season") is not None and bool(row.get("episodes"))))
+
+
+def _under_roots(path, roots):
+    target = os.path.normcase(os.path.abspath(path))
+    for root in roots:
+        base = os.path.normcase(os.path.abspath(root)).rstrip("\\/")
+        if target.startswith(base + os.sep):
+            return True
+    return False
+
+
+def _root_for(path, roots):
+    target = os.path.normcase(os.path.abspath(path))
+    best, best_len = "", -1
+    for root in roots:
+        base = os.path.normcase(os.path.abspath(root)).rstrip("\\/")
+        if target.startswith(base + os.sep) and len(base) > best_len:
+            best, best_len = os.path.abspath(root), len(base)
+    return best
+
+
+def _int_arg(name, default, lo, hi):
+    try:
+        return max(lo, min(hi, int(request.args.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def fetch_server_play(cfg):
+    """Play counts and last-played times per file, from Plex or Jellyfin."""
+    engine.server_config = cfg.get("server", {}) or {}
+    source = cfg.get("source", "Folder")
+    plays = {}
+
+    def add(path, count, last):
+        if not path:
+            return
+        entry = plays.setdefault(path, {"count": 0, "last": ""})
+        try:
+            entry["count"] = max(entry["count"], int(count or 0))
+        except (TypeError, ValueError):
+            pass
+        entry["last"] = max(entry["last"], last or "")
+
+    if source == "Plex":
+        base = engine.server_config.get("plex_url", "").rstrip("/")
+        token = engine.server_config.get("plex_token", "").strip()
+        if not base or not token:
+            raise ValueError("Set the Plex URL and token in Server settings.")
+        headers = {"X-Plex-Token": token, "Accept": "application/json"}
+        sections = engine._request_with_retry(f"{base}/library/sections", headers=headers)
+        sections.raise_for_status()
+        codes = {"movie": 1, "show": 4, "artist": 10}
+        for section in sections.json().get("MediaContainer", {}).get("Directory", []):
+            code = codes.get(section.get("type"))
+            if not code or not section.get("key"):
+                continue
+            listing = engine._request_with_retry(
+                f"{base}/library/sections/{section['key']}/all?type={code}", headers=headers)
+            listing.raise_for_status()
+            for item in listing.json().get("MediaContainer", {}).get("Metadata", []):
+                last = _epoch_iso(item.get("lastViewedAt"))
+                for media in item.get("Media", []):
+                    for part in media.get("Part", []):
+                        add(part.get("file"), item.get("viewCount"), last)
+    elif source == "Jellyfin":
+        base = engine.server_config.get("jellyfin_url", "").rstrip("/")
+        token = engine.server_config.get("jellyfin_token", "").strip()
+        if not base or not token:
+            raise ValueError("Set the Jellyfin URL and API key in Server settings.")
+        response = engine._request_with_retry(
+            f"{base}/Items",
+            params={"api_key": token, "Recursive": "true",
+                    "IncludeItemTypes": "Movie,Episode,Audio,AudioBook",
+                    "Fields": "Path,UserData"})
+        response.raise_for_status()
+        for item in response.json().get("Items", []):
+            data = item.get("UserData") or {}
+            add(item.get("Path"), data.get("PlayCount"),
+                str(data.get("LastPlayedDate") or "")[:19])
+    return plays
+
+
+def _merged_history():
+    merged = {}
+    for payload in DB.load_histories().values():
+        for key, entry in (payload.get("agg") or {}).items():
+            current = merged.setdefault(key, {"count": 0, "last": ""})
+            current["count"] = max(current["count"], int(entry.get("count") or 0))
+            current["last"] = max(current["last"], str(entry.get("last") or ""))
+    return merged
+
+
+def _apply_history_to_rows(kind, rows):
+    """Merge server play counts and imported history into library rows.
+    Only ever raises play counts and watched flags (max semantics)."""
+    if not rows or kind not in ("video", "music"):
+        return 0
+    tools.apply_history(rows, kind, _merged_history())
+    plays = DB.load_items("play")
+    for row in rows:
+        entry = plays.get(row.get("filepath") or "")
+        if not entry:
+            continue
+        count = int(entry.get("count") or 0)
+        row["play_count"] = max(int(row.get("play_count") or 0), count)
+        row["last_watched"] = max(str(row.get("last_watched") or ""),
+                                  str(entry.get("last") or ""))
+        if count > 0:
+            row["watched"] = True
+    return sum(1 for row in rows if int(row.get("play_count") or 0) > 0)
+
+
+def _lastfm_entries(cfg, max_pages=300):
+    user = str(cfg.get("lastfm_user") or "").strip()
+    key = str(cfg.get("lastfm_api_key") or "").strip()
+    if not user or not key:
+        raise ValueError("Set the Last.fm username and API key in Settings.")
+    entries, page, total_pages = [], 1, 1
+    while page <= min(total_pages, max_pages):
+        response = engine._request_with_retry(
+            "https://ws.audioscrobbler.com/2.0/",
+            params={"method": "user.getrecenttracks", "user": user, "api_key": key,
+                    "format": "json", "limit": 200, "page": page})
+        response.raise_for_status()
+        payload = response.json()
+        if "error" in payload:
+            raise ValueError(payload.get("message") or "Last.fm returned an error.")
+        attrs = payload.get("recenttracks", {}).get("@attr", {})
+        total_pages = int(attrs.get("totalPages") or 1)
+        entries.extend(tools.parse_lastfm_recent(payload))
+        page += 1
+    return entries, page - 1
+
+
+def _store_history(source, entries):
+    agg = tools.aggregate_history(entries)
+    last = max((e.get("watched_at") or "" for e in entries), default="")
+    DB.put_history(source, {"entries": len(entries), "last": last,
+                            "updated": datetime.now().isoformat(timespec="seconds"),
+                            "agg": agg})
+    return agg
+
+
+def _recompute_duplicates(kind):
+    rows = rows_for_kind(kind)
+    if kind == "video":
+        engine._mark_duplicates(rows)
+    else:
+        _mark_library_duplicates(rows, kind)
+
+
+def _detach_library_entry(path):
+    kind, row = _find_row_any(path)
+    if row is None:
+        return None
+    entry = cache_for_kind(kind).pop(path, None)
+    decision = DB.get_decision(kind, decision_key(row))
+    rows_list = rows_for_kind(kind)
+    if row in rows_list:
+        rows_list.remove(row)
+    DB.delete_item(kind, path)
+    DB.delete_decision(kind, decision_key(row))
+    return {"kind": kind, "row": dict(row), "entry": entry, "decision": decision}
+
+
+def _attach_library_entry(info, path, recompute=True):
+    kind, row = info.get("kind"), dict(info.get("row") or {})
+    if kind not in LIBRARY_KINDS or not row:
+        return
+    row["filepath"] = path
+    rows_list = rows_for_kind(kind)
+    if not any(r.get("filepath") == path for r in rows_list):
+        rows_list.append(row)
+    entry = dict(info.get("entry") or {"row": row})
+    entry["row"] = row
+    cache_for_kind(kind)[path] = entry
+    DB.put_item(kind, path, entry)
+    if isinstance(info.get("decision"), dict):
+        DB.put_decision(kind, decision_key(row), info["decision"])
+    if recompute:
+        _recompute_duplicates(kind)
+
+
+def _is_reviewed(decision):
+    return bool(decision) and bool(decision.get("locked") or decision.get("confirmed")
+                                    or decision.get("rejected"))
+
+
+def _mb_get(url, params):
+    wait = 1.1 - (time.time() - _MB_LAST_CALL["at"])
+    if wait > 0:
+        time.sleep(wait)
+    _MB_LAST_CALL["at"] = time.time()
+    response = engine._request_with_retry(url, params=params, headers=MB_HEADERS)
+    response.raise_for_status()
+    return response.json()
+
+
+def _musicbrainz_discography(artist):
+    key = tools.norm_title(artist)
+    cached = DB.lookup_get("mb_discography", key, ttl=7 * 86400)
+    if cached is not None:
+        return cached
+    found = _mb_get("https://musicbrainz.org/ws/2/artist/",
+                    {"query": f'artist:"{artist}"', "fmt": "json", "limit": 5})
+    artists = found.get("artists") or []
+    exact = [a for a in artists if tools.norm_title(a.get("name", "")) == key]
+    chosen = (exact or artists[:1] or [None])[0]
+    if not chosen or not chosen.get("id"):
+        return {"artist": artist, "mbid": "", "titles": [],
+                "error": "Artist not found on MusicBrainz."}
+    titles, offset = [], 0
+    while offset < 1000:
+        page = _mb_get("https://musicbrainz.org/ws/2/release-group",
+                       {"artist": chosen["id"], "type": "album", "fmt": "json",
+                        "limit": 100, "offset": offset})
+        groups = page.get("release-groups") or []
+        titles.extend(g["title"] for g in groups
+                      if g.get("title") and not g.get("secondary-types"))
+        offset += len(groups)
+        if not groups or offset >= int(page.get("release-group-count") or 0):
+            break
+    result = {"artist": chosen.get("name") or artist, "mbid": chosen["id"],
+              "titles": titles, "error": ""}
+    DB.lookup_put("mb_discography", key, result)
+    return result
+
+
+def _tmdb_collection(api_key, collection_id):
+    key = str(collection_id)
+    cached = DB.lookup_get("tmdb_collection", key, ttl=7 * 86400)
+    if cached is not None:
+        return cached
+    response = engine._request_with_retry(
+        f"https://api.themoviedb.org/3/collection/{collection_id}",
+        params={"api_key": api_key})
+    response.raise_for_status()
+    data = response.json()
+    parts = [{"tmdb_id": p.get("id"), "title": p.get("title") or p.get("original_title") or "",
+              "release_date": p.get("release_date") or ""}
+             for p in data.get("parts", []) if p.get("id")]
+    result = {"name": data.get("name") or "", "parts": parts}
+    DB.lookup_put("tmdb_collection", key, result)
+    return result
+
+
+def _run_identical_job(job, kind):
+    entries = []
+    for row in rows_for_kind(kind):
+        path = row.get("filepath")
+        if not path:
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        entries.append({"path": path, "size": st.st_size, "mtime": st.st_mtime})
+    job["total"] = len(entries)
+    cache = DB.load_items("hash")
+    groups = tools.identical_groups(entries, cache)
+    DB.sync_items("hash", cache)
+    job["result"] = {"groups": groups}
+    job["message"] = f"{len(groups)} identical group(s) found"
+
+
+def _run_leftovers_job(job):
+    roots = _library_roots(apply_env_secrets(load_config()))
+    items = tools.scan_leftovers(roots, min_age_hours=24)
+    job["result"] = {"items": items}
+    job["message"] = f"{len(items)} leftover item(s) found"
+
+
+def _run_franchise_job(job):
+    cfg = apply_env_secrets(load_config())
+    api_key = str(cfg.get("api_key") or "").strip()
+    if not api_key:
+        raise ValueError("Set a TMDb API key first.")
+    region = (cfg.get("region") or "GB").upper()
+    films = [r for r in rows_for_kind("video") if r.get("tmdb_id") and not _is_tv_row(r)]
+    job["total"] = len(films)
+    for index, row in enumerate(films, start=1):
+        if job["_cancel"].is_set():
+            job["status"] = "cancelled"
+            return
+        if row.get("collection_id") is None:
+            try:
+                details = engine.get_title_details(api_key, "movie", int(row["tmdb_id"]), region)
+            except (requests.RequestException, ValueError, TypeError):
+                details = {}
+            if details.get("collection_id"):
+                row["collection_id"] = details["collection_id"]
+                row["collection"] = details.get("collection", "")
+        job["progress"] = index
+    collections = {}
+    for cid in sorted({int(r["collection_id"]) for r in films if r.get("collection_id")}):
+        try:
+            collections[cid] = _tmdb_collection(api_key, cid)
+        except (requests.RequestException, ValueError) as exc:
+            add_error(f"Collection {cid} lookup failed: {exc}")
+    gaps = tools.franchise_gaps(films, collections)
+    job["result"] = {"collections": gaps}
+    job["message"] = f"{len(gaps)} franchise(s) with missing films"
+
+
+def _run_lastfm_job(job):
+    cfg = apply_env_secrets(load_config())
+    entries, pages = _lastfm_entries(cfg)
+    agg = _store_history("lastfm", entries)
+    rows = rows_for_kind("music")
+    matched = tools.apply_history(rows, "music", agg)
+    _apply_history_to_rows("music", rows)
+    job["result"] = {"tracks": len(entries), "matched": matched, "pages": pages}
+    job["message"] = f"Imported {len(entries)} play(s); matched {matched} track(s)"
+
+
+def _run_server_history_job(job):
+    cfg = apply_env_secrets(load_config())
+    plays = fetch_server_play(cfg)
+    DB.sync_items("play", plays)
+    matched = 0
+    for kind in ("video", "music"):
+        matched += _apply_history_to_rows(kind, rows_for_kind(kind))
+    job["result"] = {"files": len(plays), "matched": matched}
+    job["message"] = f"Read play data for {len(plays)} file(s)"
+
+
+@app.route("/api/history/sync-server", methods=["POST"])
+def history_sync_server():
+    job = _new_job("server-history", requested_kind(), 0)
+    threading.Thread(target=_run_job, args=(job,), daemon=True).start()
+    return jsonify({"ok": True, "job": _job_public(job)})
+
+
+@app.route("/api/history/import", methods=["POST"])
+def history_import():
+    data = request.get_json(silent=True) or {}
+    source = str(data.get("source") or "")
+    content = str(data.get("content") or "")
+    try:
+        if source == "letterboxd":
+            entries = tools.parse_letterboxd_csv(content)
+        elif source == "trakt":
+            entries = tools.parse_trakt_history(json.loads(content or "[]"))
+        else:
+            return jsonify({"ok": False, "message": "Choose Letterboxd or Trakt."}), 400
+    except (ValueError, TypeError) as exc:
+        return jsonify({"ok": False, "message": f"Could not read that file: {exc}"}), 400
+    if not entries:
+        return jsonify({"ok": False, "message": "No watch entries found in that file."}), 400
+    agg = _store_history(source, entries)
+    rows = rows_for_kind("video")
+    matched = tools.apply_history(rows, "video", agg)
+    _apply_history_to_rows("video", rows)
+    publish_state()
+    return jsonify({"ok": True, "entries": len(entries), "matched": matched,
+                    "message": f"Imported {len(entries)} entries, matched {matched} titles."})
+
+
+@app.route("/api/history/summary")
+def history_summary():
+    sources = [{"source": name, "entries": int(payload.get("entries") or 0),
+                "last": payload.get("last") or ""}
+               for name, payload in sorted(DB.load_histories().items())]
+    return jsonify({"sources": sources, "titles": len(_merged_history())})
+
+
+@app.route("/api/progress")
+def progress_route():
+    kind = requested_kind()
+    rows = rows_for_kind(kind)
+    decisions = DB.load_decisions(kind)
+    reviewed = sum(1 for row in rows if _is_reviewed(decisions.get(decision_key(row))))
+    return jsonify({"reviewed": reviewed, "total": len(rows)})
+
+
+@app.route("/api/gaps/comics")
+def gaps_comics():
+    return jsonify({"series": tools.comic_issue_gaps(rows_for_kind("comic"))})
+
+
+@app.route("/api/gaps/discography")
+def gaps_discography():
+    artist = (request.args.get("artist") or "").strip()
+    if not artist:
+        return jsonify({"error": "Enter an artist name."})
+    key = tools.norm_title(artist)
+    owned = sorted({row.get("album") for row in rows_for_kind("music")
+                    if row.get("album") and tools.norm_title(
+                        row.get("artist") or row.get("album_artist") or "") == key})
+    try:
+        found = _musicbrainz_discography(artist)
+    except (requests.RequestException, ValueError) as exc:
+        return jsonify({"error": f"MusicBrainz lookup failed: {exc}"})
+    if found.get("error"):
+        return jsonify({"error": found["error"]})
+    gaps = tools.discography_gaps(owned, found["titles"])
+    return jsonify({"artist": found["artist"], "mbid": found["mbid"],
+                    "owned": gaps["owned"], "missing": gaps["missing"],
+                    "total": gaps["total"]})
+
+
+@app.route("/api/disk-usage")
+def disk_usage_route():
+    depth = _int_arg("depth", 1, 1, 2)
+    roots = _library_roots(apply_env_secrets(load_config()))
+    return jsonify(tools.disk_usage(rows_for_kind(requested_kind()), roots, depth=depth))
+
+
+@app.route("/api/music/tidy")
+def music_tidy():
+    library = "music"
+    if _TIDY_CACHE["library"] == library and time.time() - _TIDY_CACHE["at"] < 300:
+        return jsonify(_TIDY_CACHE["data"])
+    rows = rows_for_kind(library)
+    names = {}
+    albums = {}
+    for row in rows:
+        artist = str(row.get("artist") or "").strip()
+        if artist:
+            names.setdefault(tools.norm_title(artist), {}).setdefault(artist, 0)
+            names[tools.norm_title(artist)][artist] += 1
+        album = str(row.get("album") or "").strip()
+        path = row.get("filepath") or ""
+        if not album or not path:
+            continue
+        folder = os.path.dirname(path)
+        entry = albums.setdefault((folder, album), {
+            "artists": set(), "tracks": 0, "album_artist": "",
+            "artwork_url": "", "artist": artist})
+        entry["artists"].add(tools.norm_title(artist))
+        entry["tracks"] += 1
+        entry["album_artist"] = entry["album_artist"] or str(row.get("album_artist") or "")
+        entry["artwork_url"] = entry["artwork_url"] or str(row.get("artwork_url") or "")
+    variants = [{"key": key, "names": [{"name": n, "count": c} for n, c in
+                                       sorted(counts.items(), key=lambda x: -x[1])]}
+                for key, counts in names.items() if len(counts) > 1]
+    variants.sort(key=lambda v: -sum(n["count"] for n in v["names"]))
+    compilations = []
+    missing_cover = []
+    for (folder, album), entry in sorted(albums.items(), key=lambda x: x[0][1].lower()):
+        if len(entry["artists"]) > 1 and not entry["album_artist"]:
+            compilations.append({"album": album, "folder": folder,
+                                 "artists": len(entry["artists"]), "tracks": entry["tracks"]})
+        try:
+            present = {name.lower() for name in os.listdir(folder)}
+        except OSError:
+            continue
+        if not present.intersection(COVER_FILE_NAMES) and entry["artwork_url"]:
+            missing_cover.append({"album": album, "artist": entry["album_artist"] or entry["artist"],
+                                  "folder": folder, "artwork_url": entry["artwork_url"]})
+        if len(missing_cover) >= 500:
+            break
+    data = {"artist_variants": variants[:200], "compilations": compilations[:200],
+            "missing_cover": missing_cover}
+    _TIDY_CACHE.update({"at": time.time(), "library": library, "data": data})
+    return jsonify(data)
+
+
+def _quarantine_root():
+    return os.path.join(DATA_DIR, "quarantine")
+
+
+def _retention_days():
+    try:
+        return max(1, min(3650, int(load_config().get("quarantine_retention_days") or 30)))
+    except (TypeError, ValueError):
+        return 30
+
+
+@app.route("/api/quarantine/status")
+def quarantine_status_route():
+    return jsonify(tools.quarantine_status(_quarantine_root(), _retention_days()))
+
+
+@app.route("/api/quarantine/purge", methods=["POST"])
+def quarantine_purge():
+    data = request.get_json(silent=True) or {}
+    try:
+        days = max(0, min(3650, int(data.get("retention_days", _retention_days()))))
+    except (TypeError, ValueError):
+        days = _retention_days()
+    dry_run = not bool(data.get("confirm"))
+    result = tools.purge_quarantine(_quarantine_root(), days, dry_run=dry_run)
+    if not dry_run:
+        DB.log_action("purge", {"count": result.get("purged", 0),
+                                "bytes": result.get("bytes", 0), "days": days})
+    result.update({"ok": True, "dry_run": dry_run})
+    return jsonify(result)
+
+
+@app.route("/api/cleanup/hardlink", methods=["POST"])
+def cleanup_hardlink():
+    data = request.get_json(silent=True) or {}
+    dry_run = not bool(data.get("confirm"))
+    known = {r.get("filepath") for kind in LIBRARY_KINDS for r in rows_for_kind(kind)}
+    items, rejected = [], []
+    for pair in data.get("pairs") or []:
+        keep, dup = str(pair.get("keep") or ""), str(pair.get("dup") or "")
+        if not keep or not dup or keep == dup:
+            continue
+        if keep not in known or dup not in known:
+            rejected.append({"dup": dup, "error": "Not a library file"})
+            continue
+        try:
+            size = os.path.getsize(dup)
+        except OSError:
+            rejected.append({"dup": dup, "error": "File not found"})
+            continue
+        items.append({"keep": keep, "dup": dup, "bytes": size})
+    if dry_run:
+        return jsonify({"ok": True, "dry_run": True, "count": len(items),
+                        "bytes": sum(i["bytes"] for i in items), "items": items,
+                        "failed": rejected})
+    done, failed = [], list(rejected)
+    for item in items:
+        result = tools.hardlink_duplicate(item["keep"], item["dup"])
+        if result.get("ok"):
+            done.append(item)
+        else:
+            failed.append({"dup": item["dup"], "error": result.get("error") or "Failed"})
+    action_id = DB.log_action("hardlink", {"items": done, "undone": False}) if done else None
+    return jsonify({"ok": True, "dry_run": False, "count": len(done),
+                    "bytes": sum(i["bytes"] for i in done), "failed": failed,
+                    "action_id": action_id})
+
+
+@app.route("/api/cleanup/hardlink/undo", methods=["POST"])
+def cleanup_hardlink_undo():
+    data = request.get_json(silent=True) or {}
+    action_id = data.get("action_id")
+    found = DB.get_action(action_id) if action_id else None
+    if not found:
+        return jsonify({"ok": False, "message": "Action not found."}), 404
+    _kind, detail = found
+    if detail.get("undone"):
+        return jsonify({"ok": False, "message": "Already undone."}), 400
+    restored = 0
+    for item in detail.get("items", []):
+        if tools.unhardlink(item["dup"], item["keep"]).get("ok"):
+            restored += 1
+    detail["undone"] = True
+    DB.update_action(action_id, detail)
+    return jsonify({"ok": True, "restored": restored})
+
+
+@app.route("/api/cleanup/rename-plan", methods=["POST"])
+def cleanup_rename_plan():
+    data = request.get_json(silent=True) or {}
+    if (data.get("library") or "video") != "video":
+        return jsonify({"ok": False, "message": "Renames are for Films & TV."}), 400
+    roots = _library_roots(apply_env_secrets(load_config()))
+    plan = tools.plan_renames(rows_for_kind("video"), roots)
+    return jsonify({"ok": True, "count": len(plan["moves"]), **plan})
+
+
+@app.route("/api/cleanup/rename", methods=["POST"])
+def cleanup_rename():
+    data = request.get_json(silent=True) or {}
+    dry_run = not bool(data.get("confirm"))
+    roots = _library_roots(apply_env_secrets(load_config()))
+    known = {row.get("filepath") for row in rows_for_kind("video")}
+    safe, rejected = [], []
+    for move in data.get("moves") or []:
+        src, dst = str(move.get("src") or ""), str(move.get("dst") or "")
+        if src not in known:
+            rejected.append({"src": src, "error": "Not a Films & TV file"})
+            continue
+        if not dst or not _under_roots(dst, roots):
+            rejected.append({"src": src, "error": "Target is outside the library folders"})
+            continue
+        sidecars = [{"src": str(s.get("src")), "dst": str(s.get("dst"))}
+                    for s in (move.get("sidecars") or [])
+                    if isinstance(s, dict) and s.get("src") and s.get("dst")]
+        safe.append({"src": src, "dst": dst, "sidecars": sidecars})
+    if dry_run:
+        return jsonify({"ok": True, "dry_run": True, "count": len(safe),
+                        "items": [{"src": m["src"], "dst": m["dst"]} for m in safe],
+                        "failed": rejected})
+    result = tools.apply_renames(safe)
+    for item in result["done"]:
+        info = _detach_library_entry(item["src"])
+        if info:
+            _attach_library_entry(info, item["dst"], recompute=False)
+    if result["done"]:
+        _recompute_duplicates("video")
+    action_id = (DB.log_action("rename", {"done": result["done"], "roots": roots,
+                                          "undone": False})
+                 if result["done"] else None)
+    publish_state()
+    return jsonify({"ok": True, "dry_run": False, "count": len(result["done"]),
+                    "failed": rejected + result["failed"], "action_id": action_id})
+
+
+@app.route("/api/cleanup/rename/undo", methods=["POST"])
+def cleanup_rename_undo():
+    data = request.get_json(silent=True) or {}
+    action_id = data.get("action_id")
+    found = DB.get_action(action_id) if action_id else None
+    if not found:
+        return jsonify({"ok": False, "message": "Action not found."}), 404
+    _kind, detail = found
+    if detail.get("undone"):
+        return jsonify({"ok": False, "message": "Already undone."}), 400
+    done = detail.get("done", [])
+    result = tools.undo_renames(done, roots=detail.get("roots") or [])
+    failed_srcs = {f.get("src") for f in result.get("failed", [])}
+    for item in done:
+        if item["src"] in failed_srcs:
+            continue
+        info = _detach_library_entry(item["dst"])
+        if info:
+            _attach_library_entry(info, item["src"], recompute=False)
+    _recompute_duplicates("video")
+    detail["undone"] = True
+    DB.update_action(action_id, detail)
+    publish_state()
+    return jsonify({"ok": True, "restored": result.get("restored", 0),
+                    "failed": result.get("failed", [])})
+
+
+@app.route("/api/cleanup/archive", methods=["POST"])
+def cleanup_archive():
+    data = request.get_json(silent=True) or {}
+    dest = str(data.get("dest") or "").strip()
+    dry_run = not bool(data.get("confirm"))
+    if not dest or not os.path.isdir(dest):
+        return jsonify({"ok": False, "message": "Choose an existing archive folder."}), 400
+    roots = _library_roots(apply_env_secrets(load_config()))
+    items, rejected = [], []
+    for path in data.get("paths") or []:
+        path = str(path)
+        kind, row = _find_row_any(path)
+        if row is None:
+            rejected.append({"src": path, "error": "Not a library file"})
+            continue
+        root = _root_for(path, roots)
+        rel = os.path.relpath(path, root) if root else os.path.basename(path)
+        base = os.path.basename(root.rstrip("\\/")) if root else "Archive"
+        items.append({"src": path, "dst": os.path.join(dest, base, rel),
+                      "bytes": int(row.get("file_size") or 0)})
+    if dry_run:
+        return jsonify({"ok": True, "dry_run": True, "count": len(items),
+                        "bytes": sum(i["bytes"] for i in items), "items": items,
+                        "failed": rejected})
+    moves, failed = [], list(rejected)
+    for item in items:
+        result = tools.archive_copy(item["src"], item["dst"], remove_source=True)
+        if not result.get("ok"):
+            failed.append({"src": item["src"], "error": result.get("error") or "Copy failed"})
+            continue
+        info = _detach_library_entry(item["src"]) or {}
+        moves.append({"src": item["src"], "dst": item["dst"], "bytes": item["bytes"],
+                      "info": info})
+    action_id = DB.log_action("archive", {"moves": moves, "undone": False}) if moves else None
+    publish_state()
+    return jsonify({"ok": True, "dry_run": False, "count": len(moves),
+                    "bytes": sum(m["bytes"] for m in moves), "failed": failed,
+                    "action_id": action_id})
+
+
+@app.route("/api/cleanup/archive/undo", methods=["POST"])
+def cleanup_archive_undo():
+    data = request.get_json(silent=True) or {}
+    action_id = data.get("action_id")
+    found = DB.get_action(action_id) if action_id else None
+    if not found:
+        return jsonify({"ok": False, "message": "Action not found."}), 404
+    _kind, detail = found
+    if detail.get("undone"):
+        return jsonify({"ok": False, "message": "Already undone."}), 400
+    restored, failed = 0, []
+    for move in detail.get("moves", []):
+        result = tools.archive_restore(move["dst"], move["src"])
+        if not result.get("ok"):
+            failed.append({"src": move["src"], "error": result.get("error") or "Restore failed"})
+            continue
+        restored += 1
+        info = move.get("info") or {}
+        if info.get("kind"):
+            _attach_library_entry(info, move["src"], recompute=True)
+    detail["undone"] = True
+    DB.update_action(action_id, detail)
+    publish_state()
+    return jsonify({"ok": True, "restored": restored, "failed": failed})
+
+
+@app.route("/api/music/cover-art", methods=["POST"])
+def music_cover_art():
+    data = request.get_json(silent=True) or {}
+    dry_run = not bool(data.get("confirm"))
+    roots = _library_roots(apply_env_secrets(load_config()))
+    items, failed = [], []
+    for album in data.get("albums") or []:
+        folder = str(album.get("folder") or "")
+        url = str(album.get("artwork_url") or "")
+        if not folder or not os.path.isdir(folder):
+            failed.append({"folder": folder, "error": "Folder not found"})
+        elif not url.startswith(("http://", "https://")):
+            failed.append({"folder": folder, "error": "No artwork URL"})
+        elif not _under_roots(folder, roots):
+            failed.append({"folder": folder, "error": "Outside library folders"})
+        elif any(os.path.exists(os.path.join(folder, name)) for name in COVER_FILE_NAMES):
+            failed.append({"folder": folder, "error": "Cover art already exists"})
+        else:
+            items.append({"folder": folder, "url": url,
+                          "target": os.path.join(folder, "folder.jpg")})
+    if dry_run:
+        return jsonify({"ok": True, "dry_run": True, "count": len(items),
+                        "items": [{"folder": i["folder"], "target": i["target"]} for i in items],
+                        "failed": failed})
+    created = []
+    for item in items:
+        try:
+            response = requests.get(item["url"], timeout=20)
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "")
+            if not content_type.startswith("image/") or not response.content \
+                    or len(response.content) > 15_000_000:
+                raise ValueError("Artwork is not a usable image")
+            target = item["target"]
+            if "png" in content_type:
+                target = os.path.join(item["folder"], "folder.png")
+            with open(target, "xb") as handle:
+                handle.write(response.content)
+            created.append(target)
+        except (requests.RequestException, OSError, ValueError) as exc:
+            failed.append({"folder": item["folder"], "error": str(exc)})
+    action_id = DB.log_action("cover-art", {"created": created, "undone": False}) \
+        if created else None
+    return jsonify({"ok": True, "dry_run": False, "saved": len(created),
+                    "failed": failed, "action_id": action_id})
+
+
+@app.route("/api/music/cover-art/undo", methods=["POST"])
+def music_cover_art_undo():
+    data = request.get_json(silent=True) or {}
+    action_id = data.get("action_id")
+    found = DB.get_action(action_id) if action_id else None
+    if not found:
+        return jsonify({"ok": False, "message": "Action not found."}), 404
+    _kind, detail = found
+    if detail.get("undone"):
+        return jsonify({"ok": False, "message": "Already undone."}), 400
+    restored = 0
+    for path in detail.get("created", []):
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+                restored += 1
+        except OSError:
+            continue
+    detail["undone"] = True
+    DB.update_action(action_id, detail)
+    return jsonify({"ok": True, "restored": restored})
 
 
 _ALBUM_TRACKS_CACHE = {}

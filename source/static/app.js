@@ -616,6 +616,8 @@ async function loadConfig() {
     spotifyMarket: "spotify_market",
     youtubeKey: "youtube_api_key",
     comicvineKey: "comicvine_key",
+    lastfmUser: "lastfm_user",
+    lastfmKey: "lastfm_api_key",
   }))
     $(id).value = config[key] ?? $(id).value;
   $("source").value = config.source || "Folder";
@@ -661,6 +663,7 @@ async function loadConfig() {
     ? config.schedule_library
     : "video";
   $("notifyDone").checked = !!config.notify_done;
+  $("scheduleVerify").checked = !!config.schedule_verify;
   themeMode = ["Dark", "Light", "Glass", "Industrial", "Blueprint", "System"].includes(config.theme)
     ? config.theme
     : "Dark";
@@ -680,6 +683,7 @@ async function loadConfig() {
     comicvineKey: "comicvine_key",
     omdbKey: "omdb_key",
     osKey: "opensubtitles_key",
+    lastfmKey: "lastfm_api_key",
   })) {
     if (envFlags[flag]) {
       const el = $(id);
@@ -740,6 +744,9 @@ function collectConfig() {
     schedule_time: $("scheduleTime").value || "03:00",
     schedule_library: $("scheduleLibrary").value,
     notify_done: $("notifyDone").checked,
+    schedule_verify: $("scheduleVerify")?.checked || false,
+    lastfm_user: $("lastfmUser")?.value || "",
+    lastfm_api_key: $("lastfmKey")?.value || "",
     server: config.server || {},
   };
 }
@@ -811,6 +818,7 @@ async function loadResults(reset = true) {
   else renderInspector(null);
   refreshRail();
   syncUrl();
+  window.StreamCheckFeatures?.refreshProgress?.();
 }
 function syncUrl() {
   if (!urlStateReady) return;
@@ -1313,6 +1321,8 @@ function bindQueueUI() {
   $("bulkRecheckBtn").onclick = () => recheckPaths([...selected]);
   $("bulkQuarantineBtn").onclick = () => openQuarantine([...selected]);
   $("bulkDeleteBtn").onclick = () => openDelete([...selected]);
+  $("bulkArchiveBtn").onclick = () =>
+    window.StreamCheckFeatures?.openArchive?.([...selected]);
   $("railSettingsBtn").onclick = () => showStep(1);
   $("shortcutsBtn").onclick = () => showShortcuts();
   const rr = $("regionRail");
@@ -3149,10 +3159,23 @@ function pickFolder(p) {
 }
 async function doScan() {
   await saveConfig();
+  const held = lastState?.held;
+  let acceptShrink = false;
+  if (held?.reason === "shrink") {
+    acceptShrink = confirm(
+      `${held.message || "This scan found far fewer files than the library holds."}\n\nAccept the smaller library and scan anyway?`,
+    );
+    if (!acceptShrink) {
+      toast("Scan not started — previous library kept");
+      return;
+    }
+  }
   const r = await api("/api/scan", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(collectConfig()),
+    body: JSON.stringify(
+      acceptShrink ? { ...collectConfig(), accept_shrink: true } : collectConfig(),
+    ),
   });
   if (!r.ok) {
     toast(r.message);
@@ -3232,6 +3255,7 @@ function updateServiceOptions(names, replace = false) {
 }
 function applyState(s) {
   lastState = s;
+  window.StreamCheckFeatures?.onFeatureState?.(s);
   const pct = s.total
     ? Math.min(100, Math.round(((s.current || 0) / s.total) * 100))
     : 0;
@@ -3879,6 +3903,9 @@ document.querySelectorAll("th[data-s]").forEach(
   "scheduleTime",
   "scheduleLibrary",
   "notifyDone",
+  "scheduleVerify",
+  "lastfmUser",
+  "lastfmKey",
 ].forEach((id) => $(id).addEventListener("change", saveConfig));
 $("libraryKind").addEventListener("change", async () => {
   libraryKind = $("libraryKind").value;

@@ -1,0 +1,24 @@
+/* v4.1 feature utilities (Cleanup, Completeness, Disk usage, progress, held banner) */
+.feat-stack { display: flex; flex-direction: column; gap: 22px; }
+.feat-section { border-top: 1px solid var(--border, #334155); padding-top: 14px; }
+.feat-section h3 { margin: 0 0 8px; }
+.feat-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+.feat-status { margin: 10px 0; }
+.feat-status.error { color: var(--danger, #f87171); }
+.feat-note { color: var(--muted, #94a3b8); font-size: 12px; }
+.feat-group { border: 1px solid var(--border, #334155); border-radius: 8px; padding: 10px 12px; margin: 10px 0; }
+.feat-group-head { display: flex; justify-content: space-between; gap: 10px; align-items: center; flex-wrap: wrap; }
+.feat-list { margin: 8px 0 4px; padding-left: 18px; }
+.feat-path { font-family: ui-monospace, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
+.feat-scroll { overflow-x: auto; margin: 10px 0; }
+.feat-scroll table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.feat-scroll th, .feat-scroll td { border-bottom: 1px solid var(--border, #334155); padding: 6px 8px; text-align: left; vertical-align: top; }
+.feat-progress { height: 6px; background: var(--border, #334155); border-radius: 3px; overflow: hidden; min-width: 160px; margin-top: 4px; }
+.feat-progress > div { height: 100%; width: 0; background: var(--primary, #38bdf8); transition: width .2s; }
+.held-banner { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; border: 1px solid var(--danger, #f87171); border-radius: 8px; padding: 10px 12px; margin: 0 0 12px; }
+.held-banner[hidden] { display: none; }
+.feat-treemap { display: flex; flex-direction: column; gap: 2px; height: 340px; margin: 12px 0; }
+.feat-tile { display: flex; align-items: flex-end; padding: 4px 6px; border-radius: 4px; background: var(--primary, #38bdf8); color: #0b1120; font-size: 11px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: pointer; border: 0; text-align: left; }
+.feat-tile:nth-child(3n) { background: var(--accent, #34d399); }
+.feat-tile:nth-child(3n+1) { background: #fbbf24; }
+input[type="checkbox"].feat-check { width: auto; }

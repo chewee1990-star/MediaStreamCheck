@@ -730,7 +730,7 @@ class Engine:
             return cached
         details = {
             "runtime": 0, "certification": "", "director": "",
-            "trailer_key": "", "collection": "",
+            "trailer_key": "", "collection": "", "collection_id": None,
         }
         try:
             url = f"https://api.themoviedb.org/3/{media_type}/{tmdb_id}"
@@ -789,6 +789,7 @@ class Engine:
             collection = data.get("belongs_to_collection")
             if isinstance(collection, dict):
                 details["collection"] = collection.get("name", "")
+                details["collection_id"] = collection.get("id")
         except (requests.RequestException, ValueError, KeyError, TypeError):
             pass
         with self.cache_lock:
@@ -896,6 +897,7 @@ class Engine:
         director="",
         trailer_key="",
         collection="",
+        collection_id=None,
         tmdb_id=None,
         watched=False,
         play_count=0,
@@ -944,6 +946,8 @@ class Engine:
             trailer_key = match.get("trailer_key", "") if match else ""
         if not collection:
             collection = match.get("collection", "") if match else ""
+        if collection_id is None and match:
+            collection_id = match.get("collection_id")
 
         now = datetime.now().isoformat(timespec="seconds")
         first_seen = first_seen or now
@@ -1002,6 +1006,7 @@ class Engine:
             "director": director or "",
             "trailer_key": trailer_key or "",
             "collection": collection or "",
+            "collection_id": collection_id,
             "file_size": file_size,
             "watched": bool(watched),
             "play_count": play_count or 0,

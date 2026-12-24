@@ -144,9 +144,30 @@ System (top-bar ☾ button cycles). API keys can be exported/imported as JSON
 "Open" links go to the chosen platform's own search, with a JustWatch row
 for cross-checking.
 
+v4.1 additions:
+
+- **Scan safety:** a scan stops before touching the library when a folder is not
+  connected, or when it finds far fewer files than the library holds (under 80%).
+  The previous library is kept; tick the confirmation to accept a smaller library.
+- **Play history:** Plex and Jellyfin play counts and last-played dates (movies,
+  episodes and music) feed "Most played" and the stale queues. Import Letterboxd
+  (`watched.csv`), Trakt history (JSON) or Last.fm (API key and username) in Settings.
+  Imports only ever raise play counts, and each source is replaced on re-import.
+- **Cleanup utility:** identical-copy detection by content hash (size, partial hash,
+  then SHA-256), hardlinking extra copies (same volume, undoable), leftovers (partial
+  downloads, subtitles with no video, junk files, empty folders), quarantine retention
+  with a dry-run purge, Films & TV renames to Plex/Jellyfin naming (undoable, carries
+  decisions with the file), archive-and-verify moves (undoable), and cover-art saving.
+  Artist name variants and compilation candidates are report-only.
+- **Completeness utility:** comic issue gaps, TMDb franchise gaps, and MusicBrainz
+  discography gaps for an artist.
+- **Disk usage:** folder treemap with a sortable table for the current library.
+- **Progress:** "Reviewed X of Y" for each library in Step 2.
+- **Scheduling:** optional integrity check at the scheduled scan time.
+
 ## Versioning
 
-Current version: **4.0.4**. Whenever changes are made, increment the version
+Current version: **4.1.0**. Whenever changes are made, increment the version
 minor (features) or patch (fixes), updating both `pyproject.toml` and the
 sidebar version label in `source\templates\index.html`. When the version
 increments, also create a snapshot subfolder in the project root named

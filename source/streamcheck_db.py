@@ -408,6 +408,23 @@ class Storage:
             self.conn.execute("DELETE FROM wanted WHERE id=?", (wanted_id,))
             self.conn.commit()
 
+    def put_history(self, source, payload):
+        with self.lock:
+            self._meta_set(f"history:{source}", json.dumps(payload, ensure_ascii=False))
+            self.conn.commit()
+
+    def load_histories(self):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT key, value FROM meta WHERE key LIKE 'history:%'").fetchall()
+        out = {}
+        for key, value in rows:
+            try:
+                out[key.split(":", 1)[1]] = json.loads(value)
+            except (ValueError, TypeError):
+                continue
+        return out
+
     def close(self):
         with self.lock:
             self.conn.close()

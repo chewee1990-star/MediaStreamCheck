@@ -3,8 +3,11 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import unittest.mock
+from datetime import datetime, timedelta
 
 BASE = tempfile.mkdtemp(prefix="scweb_test_")
 os.environ["APPDATA"] = BASE
@@ -19,6 +22,19 @@ core.CONFIG_PATH = os.path.join(BASE, "config.json")
 core.CACHE_PATH = os.path.join(BASE, "scan_cache.json")
 
 import StreamCheckWeb as web  # noqa: E402
+
+
+class FakeResponse:
+    def __init__(self, payload=None, content=b"", headers=None):
+        self._payload = payload
+        self.content = content
+        self.headers = headers or {}
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        return None
 
 
 class WebApiTests(unittest.TestCase):
@@ -1216,6 +1232,55 @@ class WebApiTests(unittest.TestCase):
             web.engine.cancel_event.clear()
             web.PAUSE_EVENT.set()
 
+    def test_80_scan_guard_holds_missing_root_and_shrink(self):
+        stored_calls = []
+
+        def make_adapter(files):
+            return web.LibraryAdapter(
+                kind="music",
+                collect=lambda cfg: list(files),
+                process=lambda unit, cfg, index, total: {"filepath": unit},
+                error_row=lambda u, c, e: {"filepath": str(u)},
+                mark_duplicates=lambda rows: None,
+                store=lambda rows: stored_calls.append(list(rows)),
+                save_cache=lambda: None,
+                load_cache=lambda cfg: None,
+            )
+
+        old_rows = web.MUSIC_ROWS
+        old_state = {k: web.STATE.get(k) for k in
+                     ("scanning", "message", "current", "total", "held")}
+        web.MUSIC_ROWS = [{"filepath": f"C:\\lib\\{i}.mp3", "title": str(i)}
+                          for i in range(30)]
+        try:
+            missing = os.path.join(BASE, "drive-not-connected")
+            cfg = {"library_kind": "music", "workers": 1, "source": "Folder",
+                   "folders": [missing]}
+            web.scan_pipeline(make_adapter([]), cfg)
+            self.assertEqual(stored_calls, [])
+            self.assertEqual(web.STATE["held"]["reason"], "root")
+            self.assertEqual(len(web.MUSIC_ROWS), 30)
+
+            real_root = os.path.join(BASE, "shrink-root")
+            os.makedirs(real_root, exist_ok=True)
+            cfg = {"library_kind": "music", "workers": 1, "source": "Folder",
+                   "folders": [real_root]}
+            one = [os.path.join(real_root, "one.mp3")]
+            web.scan_pipeline(make_adapter(one), cfg)
+            self.assertEqual(stored_calls, [])
+            self.assertEqual(web.STATE["held"]["reason"], "shrink")
+            self.assertEqual(web.STATE["held"]["found"], 1)
+            self.assertEqual(web.STATE["held"]["previous"], 30)
+
+            cfg["accept_shrink"] = True
+            web.scan_pipeline(make_adapter(one), cfg)
+            self.assertEqual(len(stored_calls), 1)
+            self.assertIsNone(web.STATE["held"])
+        finally:
+            web.MUSIC_ROWS = old_rows
+            web.STATE.update(old_state)
+            web.PAUSE_EVENT.set()
+
     def test_65_scan_speed_defaults(self):
         self.assertEqual(
             web.Settings.from_dict({"requests_per_minute": 60}).requests_per_minute, 240)
@@ -1532,6 +1597,440 @@ class WebApiTests(unittest.TestCase):
                 self.assertEqual(fh.read(), b"new file")
         finally:
             web.MUSIC_ROWS = old_rows
+
+    def test_81_server_play_counts_plex_and_jellyfin(self):
+        base = "http://plex.test"
+        responses = {
+            f"{base}/library/sections": FakeResponse({"MediaContainer": {"Directory": [
+                {"key": "3", "type": "artist"}, {"key": "1", "type": "movie"}]}}),
+            f"{base}/library/sections/3/all?type=10": FakeResponse({"MediaContainer": {
+                "Metadata": [{"viewCount": 7, "lastViewedAt": 1767225600,
+                              "Media": [{"Part": [{"file": r"C:\pl\song81.mp3"}]}]}]}}),
+            f"{base}/library/sections/1/all?type=1": FakeResponse({"MediaContainer": {
+                "Metadata": [{"viewCount": 0,
+                              "Media": [{"Part": [{"file": r"C:\pl\film81.mkv"}]}]}]}}),
+        }
+        old_request = web.engine._request_with_retry
+        web.engine._request_with_retry = lambda url, params=None, headers=None: responses[url]
+        try:
+            plays = web.fetch_server_play({"source": "Plex", "server": {
+                "plex_url": base, "plex_token": "t"}})
+        finally:
+            web.engine._request_with_retry = old_request
+        self.assertEqual(plays[r"C:\pl\song81.mp3"]["count"], 7)
+        self.assertTrue(plays[r"C:\pl\song81.mp3"]["last"])
+        self.assertEqual(plays[r"C:\pl\film81.mkv"]["count"], 0)
+
+        web.DB.sync_items("play", plays)
+        rows = [{"filepath": r"C:\pl\song81.mp3", "title": "Song", "artist": "A",
+                 "type": "Music"}]
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = rows
+        try:
+            web._apply_history_to_rows("music", rows)
+            self.assertEqual(rows[0]["play_count"], 7)
+            self.assertTrue(rows[0]["watched"])
+        finally:
+            web.MUSIC_ROWS = old_rows
+
+        jelly = {"Items": [{"Path": r"C:\jf\ep81.mkv", "UserData": {
+            "PlayCount": 3, "LastPlayedDate": "2026-02-03T04:05:06.0000000Z"}}]}
+        old_request = web.engine._request_with_retry
+        web.engine._request_with_retry = lambda url, params=None, headers=None: FakeResponse(jelly)
+        try:
+            plays = web.fetch_server_play({"source": "Jellyfin", "server": {
+                "jellyfin_url": "http://jf.test", "jellyfin_token": "k"}})
+        finally:
+            web.engine._request_with_retry = old_request
+        self.assertEqual(plays[r"C:\jf\ep81.mkv"],
+                         {"count": 3, "last": "2026-02-03T04:05:06"})
+
+    def test_82_history_import_summary_and_lastfm(self):
+        old_all = web.engine.all_results
+        row = {"filepath": r"C:\f\Alien (1979).mkv", "matched": "Alien",
+               "title": "Alien", "type": "Movie", "year": 1979}
+        web.engine.all_results = [row]
+        headers = {"X-Requested-With": "fetch"}
+        csv_text = ("Date,Name,Year,Letterboxd URI\n"
+                    "2026-01-02,Alien,1979,https://boxd.it/x\n"
+                    "2026-03-04,Aliens,1986,https://boxd.it/y\n")
+        try:
+            data = self.client.post("/api/history/import", headers=headers, json={
+                "source": "letterboxd", "content": csv_text, "library": "video"}).get_json()
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["entries"], 2)
+            self.assertGreaterEqual(data["matched"], 1)
+            current = web.engine.all_results[0]
+            self.assertGreaterEqual(current["play_count"], 1)
+            self.assertTrue(current["watched"])
+            summary = self.client.get("/api/history/summary").get_json()
+            self.assertIn("letterboxd", [s["source"] for s in summary["sources"]])
+            bad = self.client.post("/api/history/import", headers=headers, json={
+                "source": "trakt", "content": "not json"})
+            self.assertEqual(bad.status_code, 400)
+        finally:
+            web.engine.all_results = old_all
+
+        pages = {
+            1: {"recenttracks": {"track": [
+                {"name": "Song82", "artist": {"#text": "Band82"},
+                 "date": {"uts": "1700000000"}},
+                {"name": "Now", "artist": {"#text": "Band82"},
+                 "@attr": {"nowplaying": "true"}}],
+                "@attr": {"page": "1", "totalPages": "2"}}},
+            2: {"recenttracks": {"track": {"name": "Song82", "artist": {"#text": "Band82"},
+                                           "date": {"uts": "1700000100"}},
+                                 "@attr": {"page": "2", "totalPages": "2"}}},
+        }
+        old_request = web.engine._request_with_retry
+        old_load = web.load_config
+        old_music = web.MUSIC_ROWS
+        mrow = {"filepath": r"C:\m\Song82.mp3", "title": "Song82", "artist": "Band82",
+                "type": "Music"}
+        web.MUSIC_ROWS = [mrow]
+        web.engine._request_with_retry = lambda url, params=None, headers=None: FakeResponse(
+            pages[params["page"]])
+        web.load_config = lambda: {"lastfm_user": "me", "lastfm_api_key": "k"}
+        try:
+            job = {"_cancel": threading.Event(), "result": {}, "message": "",
+                   "status": "running", "progress": 0, "total": 0,
+                   "type": "lastfm", "kind": "music"}
+            web._run_lastfm_job(job)
+            self.assertEqual(job["result"]["tracks"], 2)
+            self.assertEqual(job["result"]["matched"], 1)
+            self.assertEqual(mrow["play_count"], 2)
+        finally:
+            web.engine._request_with_retry = old_request
+            web.load_config = old_load
+            web.MUSIC_ROWS = old_music
+
+    def test_83_identical_groups_hardlink_and_undo(self):
+        base = os.path.join(BASE, "identical83")
+        os.makedirs(base, exist_ok=True)
+        a = os.path.join(base, "a.mp3")
+        b = os.path.join(base, "b.mp3")
+        c = os.path.join(base, "c.mp3")
+        payload = b"same bytes" * 2000
+        for path, data in ((a, payload), (b, payload), (c, b"different!" * 2000)):
+            with open(path, "wb") as fh:
+                fh.write(data)
+        old_music = web.MUSIC_ROWS
+        web.MUSIC_ROWS = [{"filepath": p, "title": os.path.basename(p),
+                           "file_size": os.path.getsize(p)} for p in (a, b, c)]
+        headers = {"X-Requested-With": "fetch"}
+        try:
+            job = {"_cancel": threading.Event(), "result": {}, "message": "",
+                   "status": "running", "progress": 0, "total": 0,
+                   "type": "identical", "kind": "music"}
+            web._run_identical_job(job, "music")
+            groups = job["result"]["groups"]
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(sorted(groups[0]["paths"]), sorted([a, b]))
+
+            dry = self.client.post("/api/cleanup/hardlink", headers=headers, json={
+                "pairs": [{"keep": a, "dup": b}]}).get_json()
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["count"], 1)
+            self.assertFalse(os.path.samefile(a, b))
+
+            done = self.client.post("/api/cleanup/hardlink", headers=headers, json={
+                "pairs": [{"keep": a, "dup": b}], "confirm": True}).get_json()
+            self.assertEqual(done["count"], 1)
+            self.assertTrue(done["action_id"])
+            self.assertTrue(os.path.samefile(a, b))
+
+            undo = self.client.post("/api/cleanup/hardlink/undo", headers=headers, json={
+                "action_id": done["action_id"]}).get_json()
+            self.assertEqual(undo["restored"], 1)
+            self.assertFalse(os.path.samefile(a, b))
+            with open(b, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+
+            rejected = self.client.post("/api/cleanup/hardlink", headers=headers, json={
+                "pairs": [{"keep": a, "dup": r"C:\nowhere\nope.mp3"}]}).get_json()
+            self.assertEqual(rejected["count"], 0)
+            self.assertEqual(len(rejected["failed"]), 1)
+        finally:
+            web.MUSIC_ROWS = old_music
+
+    def test_84_rename_plan_apply_undo_keeps_decisions(self):
+        root = os.path.join(BASE, "films84")
+        os.makedirs(root, exist_ok=True)
+        src = os.path.join(root, "alien.1979.mkv")
+        with open(src, "wb") as fh:
+            fh.write(b"x" * 100)
+        with open(os.path.join(root, "alien.1979.en.srt"), "w", encoding="utf-8") as fh:
+            fh.write("1")
+        row = {"filepath": src, "matched": "Alien", "title": "Alien", "year": 1979,
+               "type": "Movie", "file_size": 100}
+        old_all = web.engine.all_results
+        old_load = web.load_config
+        web.engine.all_results = [row]
+        web.load_config = lambda: {"folders": [root], "folder": root}
+        headers = {"X-Requested-With": "fetch"}
+        try:
+            plan = self.client.post("/api/cleanup/rename-plan", headers=headers,
+                                    json={"library": "video"}).get_json()
+            self.assertEqual(plan["count"], 1)
+            move = plan["moves"][0]
+            self.assertTrue(move["dst"].endswith(
+                os.path.join("Alien (1979)", "Alien (1979).mkv")))
+            self.assertEqual(len(move["sidecars"]), 1)
+            web.DB.put_decision("video", web.decision_key(row), {"locked": True})
+
+            dry = self.client.post("/api/cleanup/rename", headers=headers,
+                                   json={"moves": plan["moves"]}).get_json()
+            self.assertTrue(dry["dry_run"])
+            self.assertTrue(os.path.exists(src))
+
+            done = self.client.post("/api/cleanup/rename", headers=headers, json={
+                "moves": plan["moves"], "confirm": True}).get_json()
+            self.assertEqual(done["count"], 1)
+            self.assertTrue(os.path.exists(move["dst"]))
+            self.assertFalse(os.path.exists(src))
+            current = web.engine.all_results[0]
+            self.assertEqual(current["filepath"], move["dst"])
+            self.assertTrue(web.DB.get_decision("video", web.decision_key(current))["locked"])
+
+            undo = self.client.post("/api/cleanup/rename/undo", headers=headers, json={
+                "action_id": done["action_id"]}).get_json()
+            self.assertEqual(undo["restored"], 1)
+            self.assertTrue(os.path.exists(src))
+            self.assertEqual(web.engine.all_results[0]["filepath"], src)
+
+            outside = self.client.post("/api/cleanup/rename", headers=headers, json={
+                "moves": [{"src": src, "dst": r"C:\elsewhere84\x.mkv"}]}).get_json()
+            self.assertEqual(len(outside["failed"]), 1)
+            self.assertTrue(os.path.exists(src))
+        finally:
+            web.engine.all_results = old_all
+            web.load_config = old_load
+
+    def test_85_archive_copies_verifies_and_undoes(self):
+        src_root = os.path.join(BASE, "arch85")
+        os.makedirs(os.path.join(src_root, "Movies"), exist_ok=True)
+        src = os.path.join(src_root, "Movies", "film.mkv")
+        with open(src, "wb") as fh:
+            fh.write(b"y" * 50)
+        dest = os.path.join(BASE, "archive-drive85")
+        os.makedirs(dest, exist_ok=True)
+        row = {"filepath": src, "matched": "Film", "title": "Film", "type": "Movie",
+               "file_size": 50}
+        old_all = web.engine.all_results
+        old_load = web.load_config
+        web.engine.all_results = [row]
+        web.load_config = lambda: {"folders": [src_root], "folder": src_root}
+        headers = {"X-Requested-With": "fetch"}
+        try:
+            dry = self.client.post("/api/cleanup/archive", headers=headers, json={
+                "paths": [src], "dest": dest}).get_json()
+            self.assertTrue(dry["dry_run"])
+            target = dry["items"][0]["dst"]
+            self.assertEqual(target, os.path.join(dest, "arch85", "Movies", "film.mkv"))
+            self.assertTrue(os.path.exists(src))
+
+            done = self.client.post("/api/cleanup/archive", headers=headers, json={
+                "paths": [src], "dest": dest, "confirm": True}).get_json()
+            self.assertEqual(done["count"], 1)
+            self.assertTrue(os.path.exists(target))
+            self.assertFalse(os.path.exists(src))
+            self.assertEqual(web.engine.all_results, [])
+
+            undo = self.client.post("/api/cleanup/archive/undo", headers=headers, json={
+                "action_id": done["action_id"]}).get_json()
+            self.assertEqual(undo["restored"], 1)
+            self.assertTrue(os.path.exists(src))
+            self.assertFalse(os.path.exists(target))
+            self.assertEqual(len(web.engine.all_results), 1)
+        finally:
+            web.engine.all_results = old_all
+            web.load_config = old_load
+
+    def test_86_leftovers_job_and_quarantine(self):
+        root = os.path.join(BASE, "left86")
+        os.makedirs(os.path.join(root, "EmptyDir"), exist_ok=True)
+        partial = os.path.join(root, "download.mkv.part")
+        with open(partial, "wb") as fh:
+            fh.write(b"z" * 20)
+        old_time = time.time() - 3 * 86400
+        os.utime(partial, (old_time, old_time))
+        old_load = web.load_config
+        web.load_config = lambda: {"folders": [root], "folder": root}
+        try:
+            job = {"_cancel": threading.Event(), "result": {}, "message": "",
+                   "status": "running", "progress": 0, "total": 0,
+                   "type": "leftovers", "kind": "video"}
+            web._run_leftovers_job(job)
+            paths = {item["path"]: item["reason"] for item in job["result"]["items"]}
+            self.assertEqual(paths.get(partial), "Partial download")
+            self.assertIn(os.path.join(root, "EmptyDir"), paths)
+
+            done = self.client.post("/api/quarantine", json={
+                "paths": [partial], "confirm": True},
+                headers={"X-Requested-With": "fetch"}).get_json()
+            self.assertEqual(done["count"], 1)
+            self.assertFalse(os.path.exists(partial))
+            undo = self.client.post("/api/quarantine/undo", json={
+                "action_id": done["action_id"]},
+                headers={"X-Requested-With": "fetch"}).get_json()
+            self.assertTrue(undo["ok"])
+            self.assertTrue(os.path.exists(partial))
+        finally:
+            web.load_config = old_load
+
+    def test_87_quarantine_status_and_purge_retention(self):
+        qroot = web._quarantine_root()
+        old_stamp = (datetime.now() - timedelta(days=40)).strftime("%Y%m%d%H%M%S")
+        new_stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        for stamp in (old_stamp, new_stamp):
+            folder = os.path.join(qroot, stamp)
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "x87-" + stamp + ".bin"), "wb") as fh:
+                fh.write(b"0123456789")
+        status = self.client.get("/api/quarantine/status").get_json()
+        self.assertGreaterEqual(status["count"], 2)
+        self.assertEqual(status["retention_days"], 30)
+        preview = self.client.post("/api/quarantine/purge", json={"retention_days": 30},
+                                   headers={"X-Requested-With": "fetch"}).get_json()
+        self.assertTrue(preview["dry_run"])
+        listed = [item["path"] for item in preview["items"]]
+        self.assertIn(os.path.join(qroot, old_stamp), listed)
+        self.assertNotIn(os.path.join(qroot, new_stamp), listed)
+        self.assertTrue(os.path.isdir(os.path.join(qroot, old_stamp)))
+        confirmed = self.client.post("/api/quarantine/purge", json={
+            "retention_days": 30, "confirm": True},
+            headers={"X-Requested-With": "fetch"}).get_json()
+        self.assertGreaterEqual(confirmed["purged"], 1)
+        self.assertFalse(os.path.isdir(os.path.join(qroot, old_stamp)))
+        self.assertTrue(os.path.isdir(os.path.join(qroot, new_stamp)))
+
+    def test_88_disk_usage_and_progress(self):
+        root = os.path.join(BASE, "du88")
+        for sub, name, size in (("A", "one.mp3", 100), ("A", "two.mp3", 50),
+                                ("B", "three.mp3", 10)):
+            folder = os.path.join(root, sub)
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, name), "wb") as fh:
+                fh.write(b"d" * size)
+        rows = [{"filepath": os.path.join(root, sub, name), "title": name,
+                 "file_size": size, "type": "Music"}
+                for sub, name, size in (("A", "one.mp3", 100), ("A", "two.mp3", 50),
+                                        ("B", "three.mp3", 10))]
+        old_rows = web.MUSIC_ROWS
+        old_load = web.load_config
+        web.MUSIC_ROWS = rows
+        web.load_config = lambda: {"folders": [root], "folder": root}
+        try:
+            usage = self.client.get("/api/disk-usage?library=music&depth=1").get_json()
+            top = usage["folders"][0]
+            self.assertEqual(os.path.basename(top["folder"]), "A")
+            self.assertEqual(top["bytes"], 150)
+            self.assertEqual(top["files"], 2)
+            self.assertEqual(usage["total_bytes"], 160)
+            web.DB.put_decision("music", web.decision_key(rows[0]), {"confirmed": True})
+            progress = self.client.get("/api/progress?library=music").get_json()
+            self.assertEqual(progress["total"], 3)
+            self.assertEqual(progress["reviewed"], 1)
+        finally:
+            web.MUSIC_ROWS = old_rows
+            web.load_config = old_load
+
+    def test_89_comic_gaps_and_music_tidy(self):
+        old_comics = web.COMIC_ROWS
+        web.COMIC_ROWS = [{"series": "Saga", "number": n, "volume": 1}
+                          for n in ("1", "2", "5")]
+        try:
+            gaps = self.client.get("/api/gaps/comics?library=comic").get_json()
+            saga = [s for s in gaps["series"] if s["series"] == "Saga"][0]
+            self.assertEqual(saga["missing"], [3, 4])
+        finally:
+            web.COMIC_ROWS = old_comics
+
+        base = os.path.join(BASE, "tidy89")
+        abbey = os.path.join(base, "Beatles", "Abbey")
+        hits = os.path.join(base, "Various", "Hits")
+        for folder in (abbey, hits):
+            os.makedirs(folder, exist_ok=True)
+        rows = [
+            {"filepath": os.path.join(abbey, "01.mp3"), "artist": "The Beatles",
+             "album": "Abbey", "artwork_url": "https://img.test/abbey.jpg"},
+            {"filepath": os.path.join(abbey, "02.mp3"), "artist": "Beatles",
+             "album": "Abbey", "artwork_url": ""},
+            {"filepath": os.path.join(hits, "01.mp3"), "artist": "Artist One",
+             "album": "Hits", "artwork_url": ""},
+            {"filepath": os.path.join(hits, "02.mp3"), "artist": "Artist Two",
+             "album": "Hits", "artwork_url": ""},
+        ]
+        old_rows = web.MUSIC_ROWS
+        web.MUSIC_ROWS = rows
+        web._TIDY_CACHE.update({"at": 0.0, "library": "", "data": None})
+        try:
+            tidy = self.client.get("/api/music/tidy").get_json()
+            variant = [v for v in tidy["artist_variants"] if v["key"] == "beatles"]
+            self.assertEqual(len(variant[0]["names"]), 2)
+            albums = [c["album"] for c in tidy["compilations"]]
+            self.assertIn("Hits", albums)
+            self.assertNotIn("Abbey", albums)
+            missing = [m["album"] for m in tidy["missing_cover"]]
+            self.assertIn("Abbey", missing)
+        finally:
+            web.MUSIC_ROWS = old_rows
+            web._TIDY_CACHE.update({"at": 0.0, "library": "", "data": None})
+
+    def test_90_cover_art_save_and_undo(self):
+        base = os.path.join(BASE, "cover90")
+        album = os.path.join(base, "Album")
+        os.makedirs(album, exist_ok=True)
+        old_get = web.requests.get
+        old_load = web.load_config
+
+        def fake_get(url, timeout=None):
+            return FakeResponse(content=b"\xff\xd8jpegdata",
+                                headers={"Content-Type": "image/jpeg"})
+
+        web.requests.get = fake_get
+        web.load_config = lambda: {"folders": [base], "folder": base}
+        headers = {"X-Requested-With": "fetch"}
+        try:
+            dry = self.client.post("/api/music/cover-art", headers=headers, json={
+                "albums": [{"folder": album, "artwork_url": "https://img.test/a.jpg"},
+                           {"folder": album, "artwork_url": "ftp://bad"}]}).get_json()
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["count"], 1)
+            self.assertFalse(os.path.exists(os.path.join(album, "folder.jpg")))
+            done = self.client.post("/api/music/cover-art", headers=headers, json={
+                "albums": [{"folder": album, "artwork_url": "https://img.test/a.jpg"}],
+                "confirm": True}).get_json()
+            self.assertEqual(done["saved"], 1)
+            target = os.path.join(album, "folder.jpg")
+            self.assertTrue(os.path.exists(target))
+            undo = self.client.post("/api/music/cover-art/undo", headers=headers, json={
+                "action_id": done["action_id"]}).get_json()
+            self.assertEqual(undo["restored"], 1)
+            self.assertFalse(os.path.exists(target))
+        finally:
+            web.requests.get = old_get
+            web.load_config = old_load
+
+    def test_91_scheduled_verify_and_settings(self):
+        cfg = {"schedule_enabled": True, "schedule_verify": True, "schedule_time": "03:00"}
+        at_three = datetime(2026, 12, 23, 3, 0)
+        self.assertTrue(web.should_run_verify(cfg, now=at_three, last_date=""))
+        self.assertFalse(web.should_run_verify(cfg, now=at_three, last_date="2026-12-23"))
+        self.assertFalse(web.should_run_verify(dict(cfg, schedule_verify=False),
+                                               now=at_three, last_date=""))
+        self.assertFalse(web.should_run_verify(cfg, now=datetime(2026, 12, 23, 3, 1),
+                                               last_date=""))
+        settings = web.Settings.from_dict({"schedule_verify": "true", "lastfm_user": " me ",
+                                           "quarantine_retention_days": 99999,
+                                           "lastfm_api_key": "SECRET-KEY-91"})
+        self.assertTrue(settings.schedule_verify)
+        self.assertEqual(settings.lastfm_user, "me")
+        self.assertEqual(settings.quarantine_retention_days, 3650)
+        self.assertNotIn("SECRET-KEY-91", repr(settings))
+        self.assertIn("held", self.client.get("/api/status").get_json())
+        rejected = self.client.post("/api/jobs", json={"type": "not-a-job"})
+        self.assertEqual(rejected.status_code, 400)
 
     def test_77_quarantine_row_removal_and_zero_byte(self):
         # Zero-byte files classify as errors, never Safe to Delete.
